@@ -586,33 +586,6 @@ type CftunnelConfig struct {
 	Remark    string `gorm:"size:500" json:"remark"`
 }
 
-// ===== 穿透服务（用户视角） =====
-
-// TunService 穿透服务：一个「目标服务」由多条线路（frp/nps/easytier/wg/cf…）提供访问
-type TunService struct {
-	BaseModel
-	Name   string `gorm:"size:100;not null" json:"name"`
-	Enable bool   `gorm:"default:false" json:"enable"`
-	// 目标地址（IP/域名）
-	TargetAddress string `gorm:"size:255;not null" json:"target_address"`
-	TargetPort    int    `gorm:"not null" json:"target_port"`
-	Protocol      string `gorm:"size:10;default:'tcp'" json:"protocol"` // tcp/udp
-	// LineRefs 关联线路 ID 列表（JSON 数组，如 ["frp:1","cftunnel:2"]）
-	LineRefs string `gorm:"type:text" json:"line_refs"`
-	// CaddySiteID 绑定的 Caddy 反向代理站点 ID（0 表示不绑定）。
-	// 选线结果变化时，会把该站点的上游目标动态切换为当前线路的入口。
-	CaddySiteID uint `gorm:"default:0" json:"caddy_site_id"`
-	// Domain 对外服务域名（可选）。选线结果变化时，若线路入口为 IP，
-	// 会通过 dnsmasq 自定义解析记录把该域名指向当前线路入口（DNS 层切换）。
-	Domain    string `gorm:"size:255" json:"domain"`
-	Status    string `gorm:"size:20;default:'stopped'" json:"status"`
-	LastError string `gorm:"type:text" json:"last_error"`
-	Remark    string `gorm:"size:500" json:"remark"`
-	// LockedLine 服务级锁线：非空且存在于 LineRefs 时，该服务的有效线路
-	// 固定为 LockedLine，不再跟随全局选线结果切换；空串表示自动（跟随全局）。
-	LockedLine string `gorm:"size:50" json:"locked_line"`
-}
-
 // ===== 线路探测历史（可观测性） =====
 
 // ProbeHistory 单条线路的一次探测结果记录（供延迟趋势/质量分析）
@@ -801,7 +774,7 @@ type CertAccount struct {
 	EabMode string `gorm:"size:20;default:'manual'" json:"eab_mode"`
 	// EAB（External Account Binding）凭据
 	EabKid     string `gorm:"size:255" json:"eab_kid"`
-	EabHmacKey string `gorm:"size:500" json:"eab_hmac_key"`
+	EabHmacKey Secret `gorm:"size:500" json:"eab_hmac_key"`
 	// 环境选择：production（正式环境）/ staging（测试环境）
 	Env string `gorm:"size:20;default:'production'" json:"env"`
 	// 是否使用代理：none（否）/ proxy（是）/ reverse_proxy（是（反向代理））
@@ -941,7 +914,7 @@ type StorageConfig struct {
 	ListenPort int    `json:"listen_port"`
 	RootPath   string `gorm:"size:500;not null" json:"root_path"`
 	Username   string `gorm:"size:100" json:"username"`
-	Password   string `gorm:"size:255" json:"password"`
+	Password   Secret `gorm:"size:255" json:"password"`
 	ReadOnly   bool   `gorm:"default:false" json:"read_only"`
 	Status     string `gorm:"size:20;default:'stopped'" json:"status"`
 	LastError  string `gorm:"type:text" json:"last_error"`
@@ -1117,10 +1090,17 @@ type CallbackTask struct {
 // SystemLog 系统日志记录
 type SystemLog struct {
 	ID      uint      `gorm:"primarykey" json:"id"`
-	Level   string    `gorm:"size:20;index" json:"level"`   // info/warn/error/debug
-	Service string    `gorm:"size:50;index" json:"service"` // system/frp/nps/easytier/ddns/caddy/portforward/stun/dnsmasq/storage/cron/waf/firewall/access/cert/callback
+	Level   string    `gorm:"size:20;index" json:"level"`   // info/warn/error/debug/audit
+	Service string    `gorm:"size:50;index" json:"service"` // system/frp/nps/easytier/ddns/caddy/portforward/stun/dnsmasq/storage/cron/waf/firewall/access/cert/callback/audit
 	Message string    `gorm:"type:text" json:"message"`
 	LogTime time.Time `gorm:"index" json:"log_time"`
+
+	// 审计扩展字段（Level=audit 时有效）
+	Actor       string `gorm:"size:100;index" json:"actor"`         // 操作者用户名
+	ActionType  string `gorm:"size:20;index" json:"action_type"`    // CREATE/UPDATE/DELETE/ENABLE/DISABLE
+	ResourceType string `gorm:"size:50;index" json:"resource_type"` // frp_proxy/caddy_site/easytier_client/...
+	ResourceID  uint   `gorm:"index" json:"resource_id"`           // 资源记录 ID
+	Diff        string `gorm:"type:text" json:"diff"`              // before/after JSON diff（脱敏后）
 }
 
 // ===== 角色常量 =====
@@ -1141,30 +1121,6 @@ var validRoles = map[string]struct{}{
 func IsValidRole(role string) bool {
 	_, ok := validRoles[role]
 	return ok
-}
-
-// ParseRoles 解析逗号分隔的角色字符串，返回去重且顺序固定的合法子集。
-func ParseRoles(raw string) string {
-	seen := make(map[string]struct{}, 3)
-	var out []string
-	for _, r := range strings.Split(raw, ",") {
-		r = strings.TrimSpace(r)
-		if r == "" {
-			continue
-		}
-		if _, ok := validRoles[r]; !ok {
-			continue
-		}
-		if _, dup := seen[r]; dup {
-			continue
-		}
-		seen[r] = struct{}{}
-		out = append(out, r)
-	}
-	if len(out) == 0 {
-		return RoleViewer
-	}
-	return strings.Join(out, ",")
 }
 
 // ===== 用户管理 =====
@@ -1306,6 +1262,7 @@ type AiProvider struct {
 // AiConversation AI 对话会话
 type AiConversation struct {
 	BaseModel
+	UserID       uint   `gorm:"index;not null;default:0" json:"-"`
 	Title        string `gorm:"size:200" json:"title"`
 	ModelName    string `gorm:"size:100" json:"model_name"`
 	ProviderID   uint   `gorm:"index" json:"provider_id"`
@@ -1607,3 +1564,12 @@ type MonitorTunnelBinding struct {
 }
 
 // Secret 敏感字符串类型：自动 AES-256-GCM 加密存储
+
+// CACert CA 证书存储
+type CACert struct {
+	BaseModel
+	CACertPEM string    `gorm:"type:text;not null" json:"ca_cert_pem"`  // CA 证书 PEM
+	CAKeyPEM  Secret    `gorm:"type:text;not null" json:"-"`            // CA 私钥 PEM（不序列化，加密存储）
+	ExpiresAt time.Time `json:"expires_at"`                             // 过期时间
+	Status    string    `gorm:"size:20;default:'active'" json:"status"` // active/expired/revoked
+}

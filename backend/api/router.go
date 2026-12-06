@@ -6,8 +6,8 @@ import (
 	"github.com/netpanel/netpanel/api/middleware"
 	"github.com/netpanel/netpanel/pkg/config"
 	"github.com/netpanel/netpanel/service/access"
+	"github.com/netpanel/netpanel/service/ai"
 	"github.com/netpanel/netpanel/service/caddy"
-	"github.com/netpanel/netpanel/service/firewall"
 	"github.com/netpanel/netpanel/service/callback"
 	"github.com/netpanel/netpanel/service/cert"
 	"github.com/netpanel/netpanel/service/cftunnel"
@@ -15,20 +15,21 @@ import (
 	"github.com/netpanel/netpanel/service/ddns"
 	"github.com/netpanel/netpanel/service/dnsmasq"
 	"github.com/netpanel/netpanel/service/easytier"
+	"github.com/netpanel/netpanel/service/firewall"
 	"github.com/netpanel/netpanel/service/frp"
 	"github.com/netpanel/netpanel/service/linereg"
+	"github.com/netpanel/netpanel/service/meshnode"
 	"github.com/netpanel/netpanel/service/nps"
 	"github.com/netpanel/netpanel/service/portforward"
+	"github.com/netpanel/netpanel/service/retention"
 	"github.com/netpanel/netpanel/service/storage"
 	"github.com/netpanel/netpanel/service/stun"
 	"github.com/netpanel/netpanel/service/syslog"
-	"github.com/netpanel/netpanel/service/tunservice"
-	"github.com/netpanel/netpanel/service/ai"
-	"github.com/netpanel/netpanel/service/meshnode"
 	"github.com/netpanel/netpanel/service/wireguard"
 	"github.com/netpanel/netpanel/service/wol"
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
+	"github.com/netpanel/netpanel/service/enrollment"
 )
 
 // RouterOptions 路由选项
@@ -52,12 +53,14 @@ type RouterOptions struct {
 	WolMgr         *wol.Manager
 	CertMgr        *cert.Manager
 	CallbackMgr    *callback.Manager
+	EnrollmentMgr *enrollment.Manager
 	SyslogMgr      *syslog.Manager
 	WireguardMgr   *wireguard.Manager
 	MeshNodeMgr    *meshnode.Manager
-	TunserviceMgr  *tunservice.Manager
 	AiMgr          *ai.Manager
 	LineregMgr     *linereg.Manager
+	// RetentionCleaner 数据保留清理器（手动清理端点用，可为 nil）
+	RetentionCleaner *retention.Cleaner
 }
 
 // NewRouter 创建路由
@@ -97,7 +100,7 @@ func NewRouter(opts RouterOptions) *gin.Engine {
 	// 公开路由（无需认证）
 	authHandler := handlers.NewAuthHandler(opts.DB, opts.Log)
 	apiV1.POST("/auth/login", authHandler.Login)
-	apiV1.POST("/auth/logout", authHandler.Logout)
+	apiV1.GET("/auth/redirect/validate", authHandler.ValidateRedirect)
 
 	// 首次初始化（无管理员时强制建首个管理员）
 	initHandler := handlers.NewInitHandler(opts.DB, opts.Log)
@@ -117,6 +120,7 @@ func NewRouter(opts RouterOptions) *gin.Engine {
 	// 需要认证的路由
 	auth := apiV1.Group("")
 	auth.Use(middleware.JWTAuth(opts.DB))
+	auth.POST("/auth/logout", authHandler.Logout)
 
 	// 需要管理员权限的路由（在 JWTAuth 之上叠加 AdminOnly）。
 	// 用于系统管理接口，以及可在宿主机/受管主机执行命令、修改宿主网络状态、
@@ -125,19 +129,26 @@ func NewRouter(opts RouterOptions) *gin.Engine {
 	admin.Use(middleware.JWTAuth(opts.DB), middleware.AdminOnly())
 
 	// 系统信息（配置读写与改密限管理员）
-	sysHandler := handlers.NewSystemHandler(opts.DB, opts.Log, opts.Config)
+	sysHandler := handlers.NewSystemHandler(opts.DB, opts.Log, opts.Config, opts.RetentionCleaner)
 	auth.GET("/system/info", sysHandler.GetInfo)
 	auth.GET("/system/stats", sysHandler.GetStats)
 	auth.GET("/system/interfaces", sysHandler.GetInterfaces)
+	auth.GET("/system/ipv6", sysHandler.GetIPv6Info)
 	auth.GET("/system/health", sysHandler.GetHealth)
 	auth.POST("/system/change-password", sysHandler.ChangePassword)
 	admin.GET("/system/config", sysHandler.GetConfig)
 	admin.PUT("/system/config", sysHandler.UpdateConfig)
+	// 手动数据保留清理（破坏性动作，仅管理员）
+	admin.POST("/system/cleanup", sysHandler.CleanupRetention)
 
 	// 端口转发（创建规则即可暴露任意内网目标，属高危能力）
-	pfHandler := handlers.NewPortForwardHandler(opts.DB, opts.Log, opts.PortForwardMgr)
+	pfHandler := handlers.NewPortForwardHandler(opts.DB, opts.Log, opts.PortForwardMgr, opts.SyslogMgr)
 	dockerHandler := handlers.NewDockerHandler()
 	auth.GET("/docker/containers", dockerHandler.ListContainers)
+	// 容器启停会改变宿主机上运行的工作负载，限管理员
+	admin.POST("/docker/containers/:id/start", dockerHandler.Start)
+	admin.POST("/docker/containers/:id/stop", dockerHandler.Stop)
+	admin.POST("/docker/containers/:id/restart", dockerHandler.Restart)
 	auth.GET("/port-forward", pfHandler.List)
 	auth.GET("/port-forward/:id/logs", pfHandler.GetLogs)
 	auth.GET("/port-forward/certs", pfHandler.ListCerts)
@@ -228,25 +239,10 @@ func NewRouter(opts RouterOptions) *gin.Engine {
 	admin.POST("/easytier/server/:id/start", etsHandler.Start)
 	admin.POST("/easytier/server/:id/stop", etsHandler.Stop)
 
-	// 穿透服务（用户视角的统一内网穿透管理）
-	tsHandler := handlers.NewTunserviceHandler(opts.DB, opts.Log, opts.TunserviceMgr)
-	auth.GET("/tunservice", tsHandler.List)
-	auth.GET("/tunservice/:id", tsHandler.Get)
-	auth.GET("/tunservice/:id/candidates", tsHandler.Candidates)
-	auth.GET("/tunservice/:id/history", tsHandler.History)
-	admin.POST("/tunservice", tsHandler.Create)
-	admin.PUT("/tunservice/:id", tsHandler.Update)
-	admin.DELETE("/tunservice/:id", tsHandler.Delete)
-	admin.POST("/tunservice/:id/start", tsHandler.Start)
-	admin.POST("/tunservice/:id/stop", tsHandler.Stop)
-	admin.GET("/tunservice/:id/speedtest", tsHandler.Speedtest)
-
 	// 线路探测策略（参数化配置）
 	lineHandler := handlers.NewLineregHandler(opts.DB, opts.Log, opts.LineregMgr)
 	auth.GET("/linereg/config", lineHandler.GetConfig)
-	auth.GET("/linereg/rebind-pending", lineHandler.PendingRebinds)
 	admin.PUT("/linereg/config", lineHandler.UpdateConfig)
-	admin.POST("/linereg/rebind-apply", lineHandler.ApplyRebinds)
 	// 线路探测历史（延迟趋势图）
 	auth.GET("/linereg/line/:line_id/history", lineHandler.LineHistory)
 
@@ -255,8 +251,8 @@ func NewRouter(opts RouterOptions) *gin.Engine {
 	auth.GET("/wireguard", wgHandler.List)
 	auth.GET("/wireguard/:id/status", wgHandler.GetStatus)
 	auth.GET("/wireguard/:id/peers", wgHandler.ListPeers)
-	auth.GET("/wireguard/:id/peers/:pid/config", wgHandler.GetPeerConfig)
-	auth.GET("/wireguard/:id/peers/:pid/qrcode", wgHandler.GetPeerQRCode)
+	admin.GET("/wireguard/:id/peers/:pid/config", wgHandler.GetPeerConfig)
+	admin.GET("/wireguard/:id/peers/:pid/qrcode", wgHandler.GetPeerQRCode)
 	admin.POST("/wireguard", wgHandler.Create)
 	admin.PUT("/wireguard/:id", wgHandler.Update)
 	admin.DELETE("/wireguard/:id", wgHandler.Delete)
@@ -327,6 +323,7 @@ func NewRouter(opts RouterOptions) *gin.Engine {
 	auth.GET("/domain/certs", certHandler.List)
 	auth.GET("/domain/certs/:id/status", certHandler.GetStatus)
 	admin.POST("/domain/certs", certHandler.Create)
+	admin.GET("/domain/certs/:id/download", certHandler.Download)
 	admin.PUT("/domain/certs/:id", certHandler.Update)
 	admin.DELETE("/domain/certs/:id", certHandler.Delete)
 	admin.POST("/domain/certs/:id/apply", certHandler.Apply)
@@ -362,6 +359,7 @@ func NewRouter(opts RouterOptions) *gin.Engine {
 	// 计划任务（写操作限管理员：shell 类型可在宿主机执行任意命令）
 	cronHandler := handlers.NewCronHandler(opts.DB, opts.Log, opts.CronMgr)
 	auth.GET("/cron", cronHandler.List)
+	auth.GET("/cron/capabilities", cronHandler.Capabilities)
 	admin.POST("/cron", cronHandler.Create)
 	admin.PUT("/cron/:id", cronHandler.Update)
 	admin.DELETE("/cron/:id", cronHandler.Delete)
@@ -471,6 +469,8 @@ func NewRouter(opts RouterOptions) *gin.Engine {
 	admin.GET("/admin/logs", syslogHandler.QueryLogs)
 	admin.GET("/admin/logs/services", syslogHandler.GetLogServices)
 	admin.DELETE("/admin/logs", syslogHandler.CleanupLogs)
+	admin.GET("/admin/audit/actors", syslogHandler.GetAuditActors)
+	admin.GET("/admin/audit/resource-types", syslogHandler.GetAuditResourceTypes)
 
 	// 用户管理
 	userHandler := handlers.NewUserHandler(opts.DB, opts.Log)
@@ -525,11 +525,11 @@ func NewRouter(opts RouterOptions) *gin.Engine {
 	auth.POST("/ai/conversations/:id/stream", aiHandler.StreamMessage)
 	auth.GET("/ai/conversations/:id/export", aiHandler.ExportConversation)
 	auth.POST("/ai/conversations/import", aiHandler.ImportConversation)
-	// AI 助理
+	// AI 助理模板所有登录用户可读，变更仅管理员可执行。
 	auth.GET("/ai/assistants", aiHandler.ListAssistants)
-	auth.POST("/ai/assistants", aiHandler.CreateAssistant)
-	auth.PUT("/ai/assistants/:id", aiHandler.UpdateAssistant)
-	auth.DELETE("/ai/assistants/:id", aiHandler.DeleteAssistant)
+	admin.POST("/ai/assistants", aiHandler.CreateAssistant)
+	admin.PUT("/ai/assistants/:id", aiHandler.UpdateAssistant)
+	admin.DELETE("/ai/assistants/:id", aiHandler.DeleteAssistant)
 	// AI 定时任务（可在宿主机触发任务）
 	auth.GET("/ai/cron-tasks", aiHandler.ListCronTasks)
 	auth.GET("/ai/cron-tasks/:id/logs", aiHandler.ListCronLogs)

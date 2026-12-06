@@ -15,6 +15,10 @@ const Root: React.FC = () => {
   const isDark = uiMode === 'dark'
   const hasWp = hasWallpaper(wallpaper)
   const primaryColor = getWallpaperColor(wallpaper)
+  // 浮层背景：动漫壁纸模式半透明（配合毛玻璃），简约模式必须实色不透明
+  const popupBg = hasWp
+    ? (isDark ? 'rgba(20,25,40,0.8)' : 'rgba(255,255,255,0.75)')
+    : (isDark ? '#1d1e26' : '#ffffff')
 
   // 同步主题属性到 HTML，供 CSS 使用
   // data-theme: 用于匹配暗色/亮色 CSS 选择器
@@ -41,7 +45,10 @@ const Root: React.FC = () => {
           borderRadius: 8,
           borderRadiusLG: 12,
           borderRadiusSM: 6,
-          fontFamily: "'MapleMono', monospace",
+          // 全局字体：与 index.css 的 --font-sans 保持一致。
+          // MapleMono 不含中文字形，若整体用它会导致中文回退到等宽字体。
+          fontFamily:
+            "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', 'Segoe UI', 'MapleMono', 'Helvetica Neue', Arial, sans-serif",
           // 暗黑模式下的颜色调整
           ...(isDark ? {
             colorBgContainer: '#17181f',
@@ -106,10 +113,10 @@ const Root: React.FC = () => {
             colorTextLightSolid: isDark ? 'rgba(255,255,255,0.85)' : undefined,
           },
           Popover: {
-            colorBgElevated: isDark ? '#242424' : undefined,
+            colorBgElevated: popupBg,
           },
           Dropdown: {
-            colorBgElevated: isDark ? '#242424' : undefined,
+            colorBgElevated: popupBg,
           },
           Alert: {
             colorInfoBg: isDark ? 'rgba(0,113,227,0.12)' : undefined,

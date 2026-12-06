@@ -496,103 +496,89 @@ func byID(t *testing.T, s *Selector, id string) Line {
 	return Line{}
 }
 
-// ---- M1：加权（Weight）与区域偏好（PreferRegion）选线 ----
+// ---- M2：健康语义（Reachable / ConsecutiveFailures / observer 转换） ----
 
-func TestWeightedSelectionPrefersHighWeight(t *testing.T) {
-	// B 更慢但权重 3x：score_B = 150/3 = 50 < score_A = 100，应选 B。
-	lines := []Line{
-		{ID: "a", Name: "a", Tool: "fake", Address: "127.0.0.1:1", Weight: 1},
-		{ID: "b", Name: "b", Tool: "fake", Address: "127.0.0.1:1", Weight: 3},
+func TestProbeResultHealthFields(t *testing.T) {
+	lines := mkLines("a")
+	s, f := newFake(lines, map[string]time.Duration{"a": 10 * time.Millisecond}, nil)
+
+	// 探测成功：reachable、连续失败 0，Snapshot 健康。
+	okRes := s.ProbeAll(context.Background())
+	if r := okRes["a"]; !r.Reachable || r.ConsecutiveFailures != 0 {
+		t.Fatalf("成功后 Reachable/ConsecutiveFailures 应为 true/0，得到 %+v", r)
 	}
-	s, _ := newFake(lines, map[string]time.Duration{
-		"a": 100 * time.Millisecond,
-		"b": 150 * time.Millisecond,
-	}, nil)
-	s.ProbeAll(context.Background())
-	if got := s.Select().LineID; got != "b" {
-		t.Fatalf("expected weighted winner b, got %q", got)
+	if h := s.Snapshot().Health["a"]; h != HealthHealthy {
+		t.Fatalf("成功后健康状态应为 healthy，得到 %q", h)
+	}
+
+	// 探测失败（threshold 默认 1）：不可达、连续失败 1，Snapshot unreachable。
+	f.errors = map[string]error{"a": errors.New("down")}
+	failRes := s.ProbeAll(context.Background())
+	if r := failRes["a"]; r.Reachable || r.ConsecutiveFailures != 1 {
+		t.Fatalf("失败后 Reachable/ConsecutiveFailures 应为 false/1，得到 %+v", r)
+	}
+	if h := s.Snapshot().Health["a"]; h != HealthUnreachable {
+		t.Fatalf("失败后健康状态应为 unreachable，得到 %q", h)
 	}
 }
 
-func TestLegacyLinesWithoutWeightKeepFastest(t *testing.T) {
-	// 未配置 Weight（全 0）= 纯延迟模式，行为与旧版一致。
-	lines := mkLines("a", "b")
-	s, _ := newFake(lines, map[string]time.Duration{
-		"a": 200 * time.Millisecond,
-		"b": 50 * time.Millisecond,
-	}, nil)
+func TestHealthObserverEnterAndRecover(t *testing.T) {
+	lines := mkLines("a")
+	s, f := newFake(lines, map[string]time.Duration{"a": 10 * time.Millisecond}, nil)
+
+	var events []HealthEvent
+	s.SetHealthObserver(func(ev HealthEvent) { events = append(events, ev) })
+
+	// 第 1 轮失败（threshold=1）→ 进入不可达。
+	f.errors = map[string]error{"a": errors.New("down")}
 	s.ProbeAll(context.Background())
-	if got := s.Select().LineID; got != "b" {
-		t.Fatalf("legacy mode should pick fastest b, got %q", got)
+	if len(events) != 1 || events[0].LineID != "a" || events[0].From != HealthHealthy || events[0].To != HealthUnreachable {
+		t.Fatalf("进入不可达事件不符: %+v", events)
+	}
+
+	// 持续失败不重复触发。
+	s.ProbeAll(context.Background())
+	if len(events) != 1 {
+		t.Fatalf("持续失败不应重复触发事件，得到 %d 个: %+v", len(events), events)
+	}
+
+	// 恢复成功 → unreachable → healthy。
+	delete(f.errors, "a")
+	s.ProbeAll(context.Background())
+	if len(events) != 2 || events[1].From != HealthUnreachable || events[1].To != HealthHealthy {
+		t.Fatalf("恢复事件不符: %+v", events)
 	}
 }
 
-func TestWeightedZeroWeightExcludedFromAutoSelection(t *testing.T) {
-	// 加权模式下 Weight<=0 的线路不参与自动选线，但仍保留在集合中（可展示/锁线）。
-	lines := []Line{
-		{ID: "fast", Name: "fast", Tool: "fake", Address: "127.0.0.1:1", Weight: 0},
-		{ID: "slow", Name: "slow", Tool: "fake", Address: "127.0.0.1:1", Weight: 1},
-	}
-	s, _ := newFake(lines, map[string]time.Duration{
-		"fast": 10 * time.Millisecond,
-		"slow": 100 * time.Millisecond,
-	}, nil)
-	s.ProbeAll(context.Background())
-	if got := s.Select().LineID; got != "slow" {
-		t.Fatalf("weight-0 line must be excluded from auto selection, got %q", got)
-	}
-	if l := byID(t, s, "fast"); l.ID != "fast" {
-		t.Fatalf("excluded line should remain registered in the set")
-	}
-}
+func TestHealthObserverThresholdAboveOne(t *testing.T) {
+	lines := mkLines("a")
+	s, f := newFake(lines, map[string]time.Duration{"a": 10 * time.Millisecond}, nil)
+	s.SetFailureThreshold(3)
 
-func TestWeightedLockedExcludedLineStillHonored(t *testing.T) {
-	// 手动锁定的线路不受加权排除影响（与 toolFilter 锁线语义一致）。
-	lines := []Line{
-		{ID: "fast", Name: "fast", Tool: "fake", Address: "127.0.0.1:1", Weight: 0},
-		{ID: "slow", Name: "slow", Tool: "fake", Address: "127.0.0.1:1", Weight: 1},
-	}
-	s, _ := newFake(lines, map[string]time.Duration{
-		"fast": 10 * time.Millisecond,
-		"slow": 100 * time.Millisecond,
-	}, nil)
-	s.Lock("fast")
-	s.ProbeAll(context.Background())
-	if got := s.Select().LineID; got != "fast" {
-		t.Fatalf("locked weight-0 line should still be honored, got %q", got)
-	}
-}
+	var events []HealthEvent
+	s.SetHealthObserver(func(ev HealthEvent) { events = append(events, ev) })
 
-func TestPreferRegionSelectsRegionFirst(t *testing.T) {
-	// cn-east 线路明显更慢，但命中偏好区域，应优先选中。
-	lines := []Line{
-		{ID: "local", Name: "local", Tool: "fake", Address: "127.0.0.1:1", Region: "cn-east", Weight: 1},
-		{ID: "remote", Name: "remote", Tool: "fake", Address: "127.0.0.1:1", Region: "us-west", Weight: 1},
-	}
-	s, _ := newFake(lines, map[string]time.Duration{
-		"local":  200 * time.Millisecond,
-		"remote": 20 * time.Millisecond,
-	}, nil)
-	s.SetPreferRegion("cn-east")
+	// 前两轮失败：degraded（阈值 3 未到），不应触发事件。
+	f.errors = map[string]error{"a": errors.New("down")}
 	s.ProbeAll(context.Background())
-	if got := s.Select().LineID; got != "local" {
-		t.Fatalf("region preference should pick cn-east local line, got %q", got)
+	s.ProbeAll(context.Background())
+	if len(events) != 0 {
+		t.Fatalf("未达阈值不应触发事件，得到 %+v", events)
 	}
-}
+	if h := s.Snapshot().Health["a"]; h != HealthDegraded {
+		t.Fatalf("两次失败（阈值 3）健康状态应为 degraded，得到 %q", h)
+	}
 
-func TestPreferRegionFallsBackWhenRegionUnavailable(t *testing.T) {
-	// 偏好区域线路全部不可用时，回退到其他区域的最优线路。
-	lines := []Line{
-		{ID: "local", Name: "local", Tool: "fake", Address: "127.0.0.1:1", Region: "cn-east", Weight: 1},
-		{ID: "remote", Name: "remote", Tool: "fake", Address: "127.0.0.1:1", Region: "us-west", Weight: 1},
-	}
-	s, _ := newFake(lines, map[string]time.Duration{
-		"local":  200 * time.Millisecond,
-		"remote": 20 * time.Millisecond,
-	}, map[string]error{"local": errors.New("down")})
-	s.SetPreferRegion("cn-east")
+	// 第三轮失败：跨过阈值 → degraded → unreachable。
 	s.ProbeAll(context.Background())
-	if got := s.Select().LineID; got != "remote" {
-		t.Fatalf("should fall back to remote when cn-east down, got %q", got)
+	if len(events) != 1 || events[0].From != HealthDegraded || events[0].To != HealthUnreachable {
+		t.Fatalf("达阈值进入不可达事件不符: %+v", events)
+	}
+
+	// 恢复 → unreachable → healthy。
+	delete(f.errors, "a")
+	s.ProbeAll(context.Background())
+	if len(events) != 2 || events[1].To != HealthHealthy {
+		t.Fatalf("恢复事件不符: %+v", events)
 	}
 }

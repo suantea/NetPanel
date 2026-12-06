@@ -2,7 +2,7 @@ package linereg
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"testing"
 	"time"
 
@@ -31,7 +31,7 @@ func newTestDB(t *testing.T) *gorm.DB {
 		&model.WireguardPeer{},
 		&model.CftunnelConfig{},
 		&model.ProbeHistory{},
-		&model.TunService{},
+		&model.SystemLog{},
 	); err != nil {
 		t.Fatalf("迁移失败: %v", err)
 	}
@@ -249,349 +249,50 @@ func TestRefreshPrunesHistory(t *testing.T) {
 	}
 }
 
-func TestApplyCaddySwitch(t *testing.T) {
-	db := newTestDB(t)
-	seedData(db)
-
-	// 创建绑定 Caddy 站点(站点 ID=9)且关联 cftunnel:1 线路的穿透服务
-	db.Create(&model.TunService{
-		Name:          "测试服务",
-		Enable:        true,
-		TargetAddress: "127.0.0.1",
-		TargetPort:    8080,
-		LineRefs:      `["frp:1","cftunnel:1"]`,
-		CaddySiteID:   9,
-	})
-
-	// 注入 Caddy 切换回调，记录调用
-	var gotSiteID uint
-	var gotUpstream string
-	var calls int
-	m := NewManager(db, nil, 0)
-	m.selector = selector.NewSelector(&fakeProber{latencies: map[string]time.Duration{
-		"frp:1": 1 * time.Millisecond,
-	}}, 0)
-	m.SetCaddyUpdater(func(siteID uint, upstream string) error {
-		calls++
-		gotSiteID = siteID
-		gotUpstream = upstream
-		return nil
-	})
-
-	m.refresh(context.Background())
-
-	// fakeProber 全部线路延迟相同，应选到第一条 frp:1
-	if calls == 0 {
-		t.Fatal("期望触发 Caddy 切换回调")
-	}
-	if gotSiteID != 9 {
-		t.Errorf("期望更新站点 9, got %d", gotSiteID)
-	}
-	if gotUpstream != "1.2.3.4:7000" {
-		t.Errorf("期望上游指向 frp:1 的地址 1.2.3.4:7000, got %q", gotUpstream)
-	}
+// errInjectProber 可注入故障的探测器（健康事件集成测试用）。
+type errInjectProber struct {
+	err error
 }
 
-func TestApplyCaddySwitchNoBinding(t *testing.T) {
-	db := newTestDB(t)
-	seedData(db)
-
-	// 服务未绑定 Caddy 站点（CaddySiteID=0），不应触发回调
-	db.Create(&model.TunService{
-		Name:          "无绑定服务",
-		Enable:        true,
-		TargetAddress: "127.0.0.1",
-		TargetPort:    8080,
-		LineRefs:      `["frp:1"]`,
-	})
-
-	calls := 0
-	m := NewManager(db, nil, 0)
-	m.selector = selector.NewSelector(&fakeProber{}, 0)
-	m.SetCaddyUpdater(func(siteID uint, upstream string) error {
-		calls++
-		return nil
-	})
-
-	m.refresh(context.Background())
-	if calls != 0 {
-		t.Fatalf("未绑定 Caddy 站点不应触发切换, got %d calls", calls)
+func (p *errInjectProber) Probe(_ context.Context, line selector.Line) selector.ProbeResult {
+	if p.err != nil {
+		return selector.ProbeResult{LineID: line.ID, Err: &selector.ProbeError{Reason: p.err.Error()}}
 	}
+	return selector.ProbeResult{LineID: line.ID, TCPLatency: 10 * time.Millisecond}
 }
 
-func TestApplyDNSSwitch(t *testing.T) {
+// TestHealthEventSinkAndSystemLog 验证健康转换事件闭环：
+// selector 探测失败 → linereg observer → SystemLog 落库 + sink 外送；恢复同理。
+func TestHealthEventSinkAndSystemLog(t *testing.T) {
 	db := newTestDB(t)
-	seedData(db)
-
-	// 创建配置了 Domain 且关联 frp:1（入口 1.2.3.4:7000，IP 地址）的穿透服务
-	db.Create(&model.TunService{
-		Name:          "DNS 服务",
-		Enable:        true,
-		TargetAddress: "127.0.0.1",
-		TargetPort:    8080,
-		Domain:        "nas.example.com",
-		LineRefs:      `["frp:1","cftunnel:1"]`,
-	})
-
-	// 注入 DNS 切换回调，记录调用
-	var gotDomain, gotIP string
-	var calls int
 	m := NewManager(db, nil, 0)
-	m.selector = selector.NewSelector(&fakeProber{latencies: map[string]time.Duration{
-		"frp:1": 1 * time.Millisecond,
-	}}, 0)
-	m.SetDNSUpdater(func(domain, ip string) error {
-		calls++
-		gotDomain = domain
-		gotIP = ip
-		return nil
-	})
+	m.SetFailureThreshold(1)
 
-	m.refresh(context.Background())
+	var sink []selector.HealthEvent
+	m.SetHealthEventSink(func(ev selector.HealthEvent) { sink = append(sink, ev) })
 
-	if calls == 0 {
-		t.Fatal("期望触发 DNS 切换回调")
+	m.SetProber(&errInjectProber{err: errors.New("down")})
+	m.selector.SetLines([]selector.Line{{ID: "frp:1", Name: "测试线路", Tool: "frp", Address: "127.0.0.1:1"}})
+
+	// 失败一轮 → 进入不可达：1 个事件 + 1 条 warn SystemLog。
+	m.selector.ProbeAll(context.Background())
+	if len(sink) != 1 || sink[0].To != selector.HealthUnreachable {
+		t.Fatalf("进入不可达事件不符: %+v", sink)
 	}
-	if gotDomain != "nas.example.com" {
-		t.Errorf("期望域名 nas.example.com, got %q", gotDomain)
-	}
-	if gotIP != "1.2.3.4" {
-		t.Errorf("期望解析到 1.2.3.4（frp:1 入口 IP）, got %q", gotIP)
-	}
-}
-
-func TestApplyDNSSwitchDomainEntrySkipped(t *testing.T) {
-	db := newTestDB(t)
-	seedData(db)
-
-	// 服务配置了 Domain，但选中线路 cftunnel:1 是域名入口（cfargotunnel.com），
-	// 无 IP 可解析，不应触发 DNS 切换（域名层走 Caddy）
-	db.Create(&model.TunService{
-		Name:          "域名入口服务",
-		Enable:        true,
-		TargetAddress: "127.0.0.1",
-		TargetPort:    8080,
-		Domain:        "web.example.com",
-		LineRefs:      `["cftunnel:1"]`,
-	})
-
-	calls := 0
-	m := NewManager(db, nil, 0)
-	// 只给 frp:1 一条线路无法复现，这里直接构造：让 selector 选中 cftunnel:1
-	// 通过 fakeProber 全同延迟时会选到 cftunnel:1（seedData 中仅该服务关联它）
-	m.selector = selector.NewSelector(&fakeProber{}, 0)
-	m.SetDNSUpdater(func(domain, ip string) error {
-		calls++
-		return nil
-	})
-
-	m.refresh(context.Background())
-	// seedData 有 6 条线路，fakeProber 全同延迟，选中的是第一条（frp:1），
-	// 但该服务只关联 cftunnel:1，所以不应触发
-	if calls != 0 {
-		t.Fatalf("域名入口线路不应触发 DNS 切换, got %d calls", calls)
-	}
-}
-
-func TestApplyCaddySwitchRollback(t *testing.T) {
-	db := newTestDB(t)
-	seedData(db)
-	db.Create(&model.TunService{
-		Name:          "回滚测试服务",
-		Enable:        true,
-		TargetAddress: "127.0.0.1",
-		TargetPort:    8080,
-		LineRefs:      `["frp:1","nps:1"]`,
-		CaddySiteID:   9,
-	})
-
-	prober := &fakeProber{latencies: map[string]time.Duration{
-		"frp:1": 1 * time.Millisecond,
-	}}
-	m := NewManager(db, nil, 0)
-	m.selector = selector.NewSelector(prober, 0)
-
-	var applied []string
-	m.SetCaddyUpdater(func(siteID uint, upstream string) error {
-		// 模拟切换到 nps:1（5.6.7.8:8024）时 Caddy API 失败
-		if upstream == "5.6.7.8:8024" {
-			return fmt.Errorf("模拟 Caddy API 失败")
-		}
-		applied = append(applied, upstream)
-		return nil
-	})
-
-	// 第一次刷新：frp:1 延迟最低，成功切换到 1.2.3.4:7000
-	m.refresh(context.Background())
-	if len(applied) != 1 || applied[0] != "1.2.3.4:7000" {
-		t.Fatalf("第一次切换期望成功到 1.2.3.4:7000, got %v", applied)
+	var cnt int64
+	db.Model(&model.SystemLog{}).Where("service = ?", "linereg").Count(&cnt)
+	if cnt != 1 {
+		t.Fatalf("SystemLog 应有 1 条 linereg 记录, got %d", cnt)
 	}
 
-	// 第二次刷新：nps:1 延迟最低，切换 5.6.7.8:8024 失败，应回滚到上次成功的 1.2.3.4:7000
-	prober.latencies = map[string]time.Duration{
-		"nps:1": 1 * time.Millisecond,
-		"frp:1": 100 * time.Millisecond,
+	// 恢复一轮 → healthy：事件 +1，SystemLog +1（info）。
+	m.SetProber(&errInjectProber{})
+	m.selector.ProbeAll(context.Background())
+	if len(sink) != 2 || sink[1].From != selector.HealthUnreachable || sink[1].To != selector.HealthHealthy {
+		t.Fatalf("恢复事件不符: %+v", sink)
 	}
-	m.refresh(context.Background())
-	if len(applied) != 2 {
-		t.Fatalf("切换失败后应触发回滚调用, applied=%v", applied)
-	}
-	if applied[1] != "1.2.3.4:7000" {
-		t.Errorf("回滚应恢复到上次成功的 1.2.3.4:7000, got %q", applied[1])
-	}
-}
-
-// TestApplyPortSwitch 端口层切换：仅未绑定 Caddy/DNS 的服务触发重绑回调。
-func TestApplyPortSwitch(t *testing.T) {
-	db := newTestDB(t)
-	seedData(db)
-	// 端口层服务：无 Caddy 站点、无域名，关联 frp:1
-	portSvc := model.TunService{
-		Name:          "SSH 服务",
-		Enable:        true,
-		TargetAddress: "192.168.1.10",
-		TargetPort:    22,
-		Protocol:      "tcp",
-		LineRefs:      `["frp:1"]`,
-	}
-	db.Create(&portSvc)
-	// 域名层服务：绑定了 Caddy 站点，不应触发端口层重绑
-	db.Create(&model.TunService{
-		Name:          "Web 服务",
-		Enable:        true,
-		TargetAddress: "192.168.1.10",
-		TargetPort:    80,
-		Protocol:      "tcp",
-		LineRefs:      `["frp:1"]`,
-		CaddySiteID:   9,
-	})
-	// DNS 层服务：配置了域名，不应触发端口层重绑
-	db.Create(&model.TunService{
-		Name:          "带域名服务",
-		Enable:        true,
-		TargetAddress: "192.168.1.10",
-		TargetPort:    8080,
-		Protocol:      "tcp",
-		LineRefs:      `["frp:1"]`,
-		Domain:        "svc.example.com",
-	})
-
-	m := NewManager(db, nil, 0)
-	var calls []string
-	m.SetPortRebinder(func(svcID uint, lineID string) error {
-		calls = append(calls, fmt.Sprintf("%d:%s", svcID, lineID))
-		return nil
-	})
-
-	m.applyPortSwitch("frp:1")
-	if len(calls) != 1 || calls[0] != fmt.Sprintf("%d:frp:1", portSvc.ID) {
-		t.Fatalf("端口层重绑应只触发端口层服务 %d, got %v", portSvc.ID, calls)
-	}
-
-	// 未关联线路不触发
-	m.applyPortSwitch("easytier:1:0")
-	if len(calls) != 1 {
-		t.Fatalf("未关联线路不应触发重绑, got %d calls", len(calls))
-	}
-
-	// 重绑失败写入 last_error，成功清空
-	m.SetPortRebinder(func(svcID uint, lineID string) error {
-		return fmt.Errorf("模拟重绑失败")
-	})
-	m.applyPortSwitch("frp:1")
-	var got model.TunService
-	if err := db.First(&got, portSvc.ID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if got.LastError == "" {
-		t.Fatal("重绑失败应写入 last_error")
-	}
-}
-
-func TestRebindModeManualQueuesPending(t *testing.T) {
-	db := newTestDB(t)
-	seedData(db)
-	portSvc := model.TunService{
-		Name:          "SSH 服务",
-		Enable:        true,
-		TargetAddress: "192.168.1.10",
-		TargetPort:    22,
-		Protocol:      "tcp",
-		LineRefs:      `["frp:1"]`,
-	}
-	db.Create(&portSvc)
-
-	m := NewManager(db, nil, 0)
-	var calls []string
-	m.SetPortRebinder(func(svcID uint, lineID string) error {
-		calls = append(calls, fmt.Sprintf("%d:%s", svcID, lineID))
-		return nil
-	})
-
-	// manual 模式：不自动重绑，只记录待重绑清单
-	m.SetRebindMode(RebindModeManual)
-	m.applyPortSwitch("frp:1")
-	if len(calls) != 0 {
-		t.Fatalf("manual 模式不应自动重绑, got %v", calls)
-	}
-	pending := m.PendingRebinds()
-	if len(pending) != 1 || pending[portSvc.ID] != "frp:1" {
-		t.Fatalf("manual 模式应记录待重绑 %d->frp:1, got %v", portSvc.ID, pending)
-	}
-
-	// 手动触发：调用重绑回调并清空清单
-	applied, err := m.ApplyPendingRebinds()
-	if err != nil {
-		t.Fatalf("ApplyPendingRebinds 失败: %v", err)
-	}
-	if applied != 1 || len(calls) != 1 || calls[0] != fmt.Sprintf("%d:frp:1", portSvc.ID) {
-		t.Fatalf("手动重绑应触发 1 次, applied=%d calls=%v", applied, calls)
-	}
-	if len(m.PendingRebinds()) != 0 {
-		t.Fatalf("手动重绑后待重绑清单应清空, got %v", m.PendingRebinds())
-	}
-}
-
-func TestRebindModeOffSkips(t *testing.T) {
-	db := newTestDB(t)
-	seedData(db)
-	portSvc := model.TunService{
-		Name:          "SSH 服务",
-		Enable:        true,
-		TargetAddress: "192.168.1.10",
-		TargetPort:    22,
-		Protocol:      "tcp",
-		LineRefs:      `["frp:1"]`,
-	}
-	db.Create(&portSvc)
-
-	m := NewManager(db, nil, 0)
-	var calls []string
-	m.SetPortRebinder(func(svcID uint, lineID string) error {
-		calls = append(calls, fmt.Sprintf("%d:%s", svcID, lineID))
-		return nil
-	})
-
-	m.SetRebindMode(RebindModeOff)
-	m.applyPortSwitch("frp:1")
-	if len(calls) != 0 {
-		t.Fatalf("off 模式不应重绑, got %v", calls)
-	}
-	if len(m.PendingRebinds()) != 0 {
-		t.Fatalf("off 模式不应记录待重绑, got %v", m.PendingRebinds())
-	}
-}
-
-func TestLineHost(t *testing.T) {
-	cases := map[string]string{
-		"1.2.3.4:7000":                   "1.2.3.4",
-		"my-tunnel.cfargotunnel.com:443": "my-tunnel.cfargotunnel.com",
-		"plain-host":                     "plain-host",
-		"":                               "",
-	}
-	for in, want := range cases {
-		if got := lineHost(in); got != want {
-			t.Errorf("lineHost(%q) = %q, want %q", in, got, want)
-		}
+	db.Model(&model.SystemLog{}).Where("service = ?", "linereg").Count(&cnt)
+	if cnt != 2 {
+		t.Fatalf("SystemLog 应有 2 条 linereg 记录, got %d", cnt)
 	}
 }

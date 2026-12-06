@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -47,7 +48,6 @@ import (
 	"github.com/netpanel/netpanel/service/storage"
 	"github.com/netpanel/netpanel/service/stun"
 	"github.com/netpanel/netpanel/service/syslog"
-	"github.com/netpanel/netpanel/service/tunservice"
 	"github.com/netpanel/netpanel/service/waf"
 	"github.com/netpanel/netpanel/service/wireguard"
 	"github.com/netpanel/netpanel/service/wol"
@@ -165,8 +165,12 @@ func startServer() *http.Server {
 	}
 
 	// 确保数据目录存在
-	if err := os.MkdirAll(*dataDir, 0755); err != nil {
+	if err := os.MkdirAll(*dataDir, 0700); err != nil {
 		log.Fatalf("创建数据目录失败: %v", err)
+	}
+
+	if err := os.Chmod(*dataDir, 0700); err != nil && runtime.GOOS != "windows" {
+		log.Fatalf("设置数据目录权限失败: %v", err)
 	}
 
 	// 初始化配置
@@ -179,6 +183,20 @@ func startServer() *http.Server {
 	}
 	log.Infof("[系统核心] 签名密钥已加载（指纹 %s）", secret.Fingerprint())
 
+	// 敏感字段加密为可选功能：显式配置 NETPANEL_SECRET_KEY 或数据目录中的
+	// secret.key 时启用加密；两者均不存在时以明文存储，便于无密钥部署。
+	if err := crypto.InitKeyFromDataDir(*dataDir); err != nil {
+		log.Fatalf("敏感配置加密密钥初始化失败: %v", err)
+	}
+	if crypto.IsInitialized() {
+		log.Infof("[init] 敏感配置字段加密已启用")
+	} else {
+		log.Warn("[init] 未配置敏感配置加密密钥；敏感字段将以明文存储，请确保数据目录和备份安全")
+		if _, err := os.Stat(filepath.Join(*dataDir, "netpanel.db")); err == nil {
+			log.Warn("[init] 数据库已存在且未加载加密密钥；若其凭据曾加密，将显示为不可解读的数据，需恢复原密钥")
+		}
+	}
+
 	// 初始化数据库
 	db, err := model.InitDB(*dataDir)
 	if err != nil {
@@ -187,12 +205,6 @@ func startServer() *http.Server {
 
 	// 初始化系统日志管理器，并注入全局日志写入器
 	// 必须在各服务 logger 创建之前完成，确保 DBHook 能正常写入
-	// 初始化加密模块（敏感配置 AES-256-GCM 加密存储）
-	if err := crypto.InitKey(); err != nil {
-		log.Warnf("[init] %v，敏感配置将以明文存储", err)
-	} else {
-		log.Infof("[init] 加密模块已初始化")
-	}
 
 	syslogMgr := syslog.NewManager(db, log)
 	logger.SetDBWriter(syslogMgr)
@@ -254,7 +266,7 @@ func startServer() *http.Server {
 	// 监控管理器
 	logMonitor := logger.NewDBLogger(log, "monitor")
 	monitorMgr := monitor.NewManagerWithDataDir(db, *dataDir)
-	_ = logMonitor // 暂时不使用，预留给未来的日志集成
+	_ = logMonitor
 
 	// WAF 引擎管理器（全局默认，供 Caddy 中间件与 Handler 使用）；
 	// 同时启动攻击日志保留清理（7 天）
@@ -262,20 +274,20 @@ func startServer() *http.Server {
 	waf.SetDefault(wafMgr)
 	wafMgr.StartRetention()
 
-	// 线路注册中心：汇总 frp/nps/easytier/wg 入口为线路，驱动自动测速选线
+	// 线路注册中心
 	lineregMgr := linereg.NewManager(db, log, 0)
-	// 切换落地：选线结果变化时热加载 Caddy 反代目标（域名层）与 DNS 解析（DNS 层）
-	lineregMgr.SetCaddyUpdater(caddyMgr.UpdateUpstream)
-	lineregMgr.SetDNSUpdater(dnsmasqMgr.SetRecord)
 
-	// 穿透服务层（用户视角）：聚合各工具线路，支持统一启停
-	tunserviceMgr := tunservice.NewManager(db, log, lineregMgr,
-		frpMgr, npsMgr, easytierMgr, wireguardMgr, cftunnelMgr)
-	// 端口层切换落地：选线变化时自动重绑未绑定 Caddy/DNS 的 TCP/UDP 穿透服务
-	lineregMgr.SetPortRebinder(tunserviceMgr.RebindPort)
-
+	// 线路健康转换事件（进入不可达 / 恢复）→ 触发用户配置的 callback 任务
+	// （trigger_type: line_unreachable / line_recovered；UI 创建入口后续版本提供）
+	lineregMgr.SetHealthEventSink(func(ev linereg.LineHealthEvent) {
+		typ := "line_recovered"
+		if ev.To == "unreachable" {
+			typ = "line_unreachable"
+		}
+		callbackMgr.Trigger(callback.TriggerEvent{Type: typ})
+	})
 	// MCP 服务端（本地回环，供 AI 助手配置管理与异常诊断）
-	mcpSrv := mcp.NewServer(db, log, tunserviceMgr, lineregMgr,
+	mcpSrv := mcp.NewServer(db, log, lineregMgr,
 		frpMgr, npsMgr, easytierMgr, wireguardMgr, cftunnelMgr, portforwardMgr,
 		":18090", cfg.MCPToken)
 	if err := mcpSrv.Start(); err != nil {
@@ -332,10 +344,11 @@ func startServer() *http.Server {
 
 	// 初始化路由
 	router := api.NewRouter(api.RouterOptions{
-		DB:             db,
-		Log:            log,
-		Config:         cfg,
-		PortForwardMgr: portforwardMgr,
+		DB:               db,
+		Log:              log,
+		Config:           cfg,
+		RetentionCleaner: retentionCleaner,
+		PortForwardMgr:   portforwardMgr,
 		StunMgr:        stunMgr,
 		FrpMgr:         frpMgr,
 		NpsMgr:         npsMgr,
@@ -349,12 +362,11 @@ func startServer() *http.Server {
 		FirewallMgr:    firewallMgr,
 		WireguardMgr:   wireguardMgr,
 		MeshNodeMgr:    meshNodeMgr,
-		TunserviceMgr:  tunserviceMgr,
 		LineregMgr:     lineregMgr,
 		DnsmasqMgr:     dnsmasqMgr,
 		WolMgr:         wolMgr,
 		CertMgr:        certMgr,
-		CallbackMgr:    callbackMgr,
+		CallbackMgr:     callbackMgr,
 		SyslogMgr:      syslogMgr,
 		AiMgr:          aiMgr,
 	})

@@ -34,6 +34,10 @@ export const frpcApi = {
   stop: (id: number) => request.post(`/v1/frpc/${id}/stop`),
   speedtest: () => request.get('/v1/frpc/speedtest'),
   restart: (id: number) => request.post(`/v1/frpc/${id}/restart`),
+  listProxies: (id: number) => request.get(`/v1/frpc/${id}/proxies`),
+  createProxy: (id: number, data: any) => request.post(`/v1/frpc/${id}/proxies`, data),
+  updateProxy: (id: number, proxyId: number, data: any) => request.put(`/v1/frpc/${id}/proxies/${proxyId}`, data),
+  deleteProxy: (id: number, proxyId: number) => request.delete(`/v1/frpc/${id}/proxies/${proxyId}`),
 }
 
 // ===== FRP 服务端 =====
@@ -108,21 +112,10 @@ export const cftunnelApi = {
   getLogs: (id: number) => request.get(`/v1/cftunnel/${id}/logs`),
   getBinaryPath: () => request.get('/v1/cftunnel/binary'),
   getDownloadInfo: () => request.get('/v1/cftunnel/download/info'),
-  downloadBinary: () => '/api/v1/cftunnel/download', // 返回 SSE 流式 URL
-}
-
-// ===== 穿透服务（统一内网穿透管理） =====
-export const tunserviceApi = {
-  list: () => request.get('/v1/tunservice'),
-  get: (id: number) => request.get(`/v1/tunservice/${id}`),
-  create: (data: any) => request.post('/v1/tunservice', data),
-  update: (id: number, data: any) => request.put(`/v1/tunservice/${id}`, data),
-  delete: (id: number) => request.delete(`/v1/tunservice/${id}`),
-  start: (id: number) => request.post(`/v1/tunservice/${id}/start`),
-  stop: (id: number) => request.post(`/v1/tunservice/${id}/stop`),
-  candidates: (id: number) => request.get(`/v1/tunservice/${id}/candidates`),
-  history: (id: number, limit = 100) => request.get(`/v1/tunservice/${id}/history?limit=${limit}`),
-  speedtest: (id: number) => request.get(`/v1/tunservice/${id}/speedtest`),
+  downloadBinary: (token: string) => fetch('/api/v1/cftunnel/download', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  }),
 }
 
 // ===== WireGuard =====
@@ -203,6 +196,7 @@ export const domainCertApi = {
   apply: (id: number) => request.post(`/v1/domain/certs/${id}/apply`),
   renew: (id: number) => request.post(`/v1/domain/certs/${id}/renew`),
   getStatus: (id: number) => request.get(`/v1/domain/certs/${id}/status`),
+  download: (id: number) => request.get(`/v1/domain/certs/${id}/download`, { responseType: 'blob' }) as unknown as Promise<Blob>,
   // ACME 分步操作
   stepCreateOrder: (id: number) => request.post(`/v1/domain/certs/${id}/step/create-order`),
   stepSetDNS: (id: number) => request.post(`/v1/domain/certs/${id}/step/set-dns`),
@@ -252,12 +246,21 @@ export const dnsmasqApi = {
 // ===== 计划任务 =====
 export const cronApi = {
   list: () => request.get('/v1/cron'),
+  capabilities: () => request.get('/v1/cron/capabilities'),
   create: (data: any) => request.post('/v1/cron', data),
   update: (id: number, data: any) => request.put(`/v1/cron/${id}`, data),
   delete: (id: number) => request.delete(`/v1/cron/${id}`),
   enable: (id: number) => request.post(`/v1/cron/${id}/enable`),
   disable: (id: number) => request.post(`/v1/cron/${id}/disable`),
   runNow: (id: number) => request.post(`/v1/cron/${id}/run`),
+}
+
+// ===== Docker 容器 =====
+export const dockerApi = {
+  list: (all = false) => request.get(`/v1/docker/containers?all=${all ? 1 : 0}`),
+  start: (id: string) => request.post(`/v1/docker/containers/${encodeURIComponent(id)}/start`),
+  stop: (id: string) => request.post(`/v1/docker/containers/${encodeURIComponent(id)}/stop`),
+  restart: (id: string) => request.post(`/v1/docker/containers/${encodeURIComponent(id)}/restart`),
 }
 
 // ===== 网络存储 =====
@@ -345,6 +348,12 @@ export const callbackTaskApi = {
   delete: (id: number) => request.delete(`/v1/callback/tasks/${id}`),
 }
 
+// ===== 认证 =====
+export const authApi = {
+  login: (data: any) => request.post('/v1/auth/login', data),
+  validateRedirect: (url: string) => request.get('/v1/auth/redirect/validate', { params: { url } }),
+}
+
 // ===== 系统 =====
 export const systemApi = {
   getInfo: () => request.get('/v1/system/info'),
@@ -353,7 +362,9 @@ export const systemApi = {
   updateConfig: (data: any) => request.put('/v1/system/config', data),
   changePassword: (data: any) => request.post('/v1/system/change-password', data),
   getInterfaces: () => request.get('/v1/system/interfaces'),
-  login: (data: any) => request.post('/v1/auth/login', data),
+  getIPv6Info: () => request.get('/v1/system/ipv6'),
+  getHealth: () => request.get('/v1/system/health'),
+  cleanupRetention: () => request.post('/v1/system/cleanup'),
 }
 
 // ===== 系统管理（日志 + 用户）=====
@@ -361,7 +372,11 @@ export const adminApi = {
   // 日志查看
   queryLogs: (params?: any) => request.get('/v1/admin/logs', { params }),
   getLogServices: () => request.get('/v1/admin/logs/services'),
-  cleanupLogs: (days: number) => request.delete('/v1/admin/logs', { params: { days } }),
+  cleanupLogs: (days: number) => request.delete("/v1/admin/logs", { params: { days } }),
+  // 审计查询
+  queryAuditLogs: (params?: any) => request.get("/v1/admin/logs", { params }),
+  getAuditActors: () => request.get("/v1/admin/audit/actors"),
+  getAuditResourceTypes: () => request.get("/v1/admin/audit/resource-types"),
   // 用户管理
   listUsers: () => request.get('/v1/admin/users'),
   createUser: (data: any) => request.post('/v1/admin/users', data),
@@ -439,6 +454,7 @@ export function createRemoteTunnelApi(tunnelType: string, nodeId: number, isLoca
     start: (id: number) => meshNodeApi.proxyPost(nodeId, `${basePath}/${id}/start`),
     stop: (id: number) => meshNodeApi.proxyPost(nodeId, `${basePath}/${id}/stop`),
     restart: (id: number) => meshNodeApi.proxyPost(nodeId, `${basePath}/${id}/restart`),
+    speedtest: () => meshNodeApi.proxyGet(nodeId, '/frpc/speedtest'),
     // FRP 客户端代理管理
     listProxies: (frpcId: number) => meshNodeApi.proxyGet(nodeId, `/frpc/${frpcId}/proxies`),
     createProxy: (frpcId: number, data: any) => meshNodeApi.proxyPost(nodeId, `/frpc/${frpcId}/proxies`, data),
@@ -594,21 +610,4 @@ export const initApi = {
   networkInfo: () => request.get('/v1/init/network-info'),
 }
 
-// ===== 线路探测策略（linereg） =====
-export interface ProbeConfig {
-    interval_sec: number
-    failure_threshold: number
-    tolerance_ms: number
-    max_concurrent: number
-    tool_filter: string
-    rebind_mode: string
-}
 
-export const lineregApi = {
-    getConfig: () => request.get<ProbeConfig>('/v1/linereg/config'),
-    updateConfig: (data: ProbeConfig) => request.put('/v1/linereg/config', data),
-    rebindPending: () => request.get('/v1/linereg/rebind-pending'),
-    rebindApply: () => request.post('/v1/linereg/rebind-apply'),
-    // 单线路探测历史（延迟趋势图）
-    getLineHistory: (lineId: string, limit = 100) => request.get(`/v1/linereg/line/${encodeURIComponent(lineId)}/history?limit=${limit}`),
-}

@@ -38,18 +38,6 @@ type Line struct {
 	// ProbeURL 可选。非空时额外做一次 HTTP 204 探测（用于区分「能连上」与
 	// 「能正常出网」）。
 	ProbeURL string
-
-	// Weight 选线权重：>1 强化、0~1 弱化，默认 1.0。
-	// 只要集合内存在任意 Weight != 0 的线路即进入「加权模式」：选线按
-	// score = 有效延迟 / Weight 排序（权重越大得分越优）；加权模式下
-	// Weight <= 0 的线路不参与自动选线（仍保留在集合中，可展示与手动锁定）。
-	// 全部未配置（全 0）= 纯延迟模式，等价旧行为。
-	Weight float64
-
-	// Region 线路所属区域（如 "cn-east" / "us-west"）。配合 Selector 的
-	// PreferRegion 实现「就近优先」：命中偏好区域的可用线路优先于其他区域，
-	// 区域内仍按 score 排序。空 = 不参与区域匹配。
-	Region string
 }
 
 // ProbeResult 单条线路的一次测速结果。
@@ -61,6 +49,14 @@ type ProbeResult struct {
 	HTTPLatency time.Duration
 	// Err 非空表示该线路本次不可用（超时/拒绝/握手失败）。
 	Err error
+
+	// Reachable 本轮探测节点是否可达（Err==nil 时为 true）。由 ProbeAll
+	// 刷新连续失败计数后回填，供 API/UI 区分「瞬时失败」与「持续不可达」。
+	Reachable bool
+	// ConsecutiveFailures 该线路截至本轮探测的连续失败次数（成功清零）。
+	// 达到 failureThreshold 即视为持续不可达（unreachable），会从自动选线
+	// 候选剔除，恢复成功后自动清零重新纳入。
+	ConsecutiveFailures int
 }
 
 // ProbeError 标记线路不可用，带人类可读原因。
@@ -165,6 +161,51 @@ type Selection struct {
 	Latency time.Duration
 }
 
+// HealthState 线路健康状态（由 Selector 依据连续失败计数派生，非持久）。
+type HealthState string
+
+// 健康状态取值。
+const (
+	// HealthHealthy 最近一次探测成功（连续失败计数为 0）。
+	HealthHealthy HealthState = "healthy"
+	// HealthDegraded 连续失败但未达阈值（仅当 failureThreshold>1 时出现）。
+	// 仍有 lastGood 兜底时 usable() 仍可能判定其可用。
+	HealthDegraded HealthState = "degraded"
+	// HealthUnreachable 连续失败次数达到阈值，已从自动选线候选剔除；
+	// 恢复（探测成功）后自动重新纳入。
+	HealthUnreachable HealthState = "unreachable"
+)
+
+// HealthEvent 线路健康状态转换事件：仅在跨过 unreachable 边界时产生 ——
+// 进入不可达（healthy/degraded → unreachable）或恢复（unreachable → healthy）。
+// 供上层（如 linereg）写日志、触发通知或回调。
+type HealthEvent struct {
+	LineID string
+	Tool   string
+	From   HealthState
+	To     HealthState
+	// ConsecutiveFailures 事件发生时该线路的连续失败次数。
+	ConsecutiveFailures int
+	At                  time.Time
+}
+
+// HealthObserver 健康状态转换观察者。在 ProbeAll 的调用方 goroutine 内被调用
+// （已持锁解除后），实现须快速返回；需要耗时操作请自行异步化。
+type HealthObserver func(ev HealthEvent)
+
+// stateOf 由连续失败次数派生健康状态（failureThreshold<=1 时退化为
+// healthy/unreachable 二态）。stateOf 不依赖 lastGood：线路是否「可用」由
+// usable() 判定（含兜底），健康状态只反映失败计数，两者语义分离。
+func stateOf(streak, threshold int) HealthState {
+	if streak >= threshold {
+		return HealthUnreachable
+	}
+	if streak == 0 {
+		return HealthHealthy
+	}
+	return HealthDegraded
+}
+
 // Selector 持有线路集合与选线状态，负责并发测速与自动/手动选线。
 type Selector struct {
 	mu sync.Mutex
@@ -196,8 +237,8 @@ type Selector struct {
 	lockedLine string
 	// current 当前生效线路 id。
 	current string
-	// preferRegion 客户端偏好区域：非空时自动选线优先命中的区域（就近优先）。
-	preferRegion string
+	// healthObserver 健康状态转换观察者（跨过 unreachable 边界时回调）。
+	healthObserver HealthObserver
 }
 
 // NewSelector 创建选择器。tolerance<=0 时取默认 50ms；maxConcurrent<=0 时
@@ -304,21 +345,6 @@ func (s *Selector) Tolerance() time.Duration {
 	return s.tolerance
 }
 
-// SetPreferRegion 设置客户端偏好区域（就近优先）。空串 = 关闭区域偏好。
-// 须在首次 ProbeAll 前调用，否则不保证生效。
-func (s *Selector) SetPreferRegion(region string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.preferRegion = region
-}
-
-// PreferRegion 返回当前偏好区域。
-func (s *Selector) PreferRegion() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.preferRegion
-}
-
 // SetLines 全量替换线路集合（保留锁线与当前选择；失效的锁线自动解除）。
 // 拷贝传入 slice，避免调用方后续修改污染内部状态。
 func (s *Selector) SetLines(lines []Line) {
@@ -364,6 +390,15 @@ func (s *Selector) SetProber(p Prober) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prober = p
+}
+
+// SetHealthObserver 注册健康状态转换观察者（进入不可达 / 恢复时回调）。
+// 观察者在 ProbeAll 的调用方 goroutine 内、锁外被调用；传 nil 可取消。
+// 建议在首次 ProbeAll 前设置，避免错过早期事件。
+func (s *Selector) SetHealthObserver(fn HealthObserver) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.healthObserver = fn
 }
 
 // ProbeLines 对给定线路做一次即时并发测速，不刷新内部选线状态
@@ -457,17 +492,55 @@ func (s *Selector) ProbeAll(ctx context.Context) map[string]ProbeResult {
 	wg.Wait()
 
 	s.mu.Lock()
-	s.results = results
-	// 更新连续失败计数与最近成功结果：成功清零，失败累加（供阈值判可用）。
+	// 锁内收集健康转换事件，锁外统一派发（观察者可能在回调里反向调用
+	// Selector，持锁派发会死锁）。
+	observer := s.healthObserver
+	var events []HealthEvent
+	toolOf := make(map[string]string, len(s.lines))
+	for _, l := range s.lines {
+		toolOf[l.ID] = l.Tool
+	}
+	now := time.Now()
+	// 更新连续失败计数与最近成功结果：成功清零，失败累加（供阈值判可用）；
+	// 同时回填健康字段（Reachable / ConsecutiveFailures）到本次结果副本。
 	for id, r := range results {
+		prevStreak := s.failStreak[id]
 		if r.Err != nil {
 			s.failStreak[id]++
 		} else {
 			s.failStreak[id] = 0
 			s.lastGood[id] = r
 		}
+		curStreak := s.failStreak[id]
+
+		r.Reachable = r.Err == nil
+		r.ConsecutiveFailures = curStreak
+		results[id] = r
+
+		// 仅跨过 unreachable 边界（进入不可达 / 恢复）时产生事件，
+		// 避免 healthy↔degraded 的瞬时抖动刷屏。
+		from := stateOf(prevStreak, s.failureThreshold)
+		to := stateOf(curStreak, s.failureThreshold)
+		if (from == HealthUnreachable) != (to == HealthUnreachable) {
+			events = append(events, HealthEvent{
+				LineID:              id,
+				Tool:                toolOf[id],
+				From:                from,
+				To:                  to,
+				ConsecutiveFailures: curStreak,
+				At:                  now,
+			})
+		}
 	}
+	s.results = results
 	s.mu.Unlock()
+
+	// 锁外派发健康转换事件。
+	for _, ev := range events {
+		if observer != nil {
+			observer(ev)
+		}
+	}
 	return results
 }
 
@@ -517,38 +590,9 @@ func (s *Selector) latencyFor(r ProbeResult) time.Duration {
 	return effectiveLatency(r)
 }
 
-// weightedMode 是否处于加权模式：集合内存在任意 Weight != 0 的线路。
-// 需在持有 s.mu 时调用。全部未配置（全 0）= 纯延迟模式（旧行为）。
-func (s *Selector) weightedMode() bool {
-	for _, l := range s.lines {
-		if l.Weight != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// weightOf 返回线路 id 对应的权重：未找到或未配置（<=0）时返回 1.0（中性）。
-func (s *Selector) weightOf(id string) float64 {
-	for _, l := range s.lines {
-		if l.ID == id && l.Weight > 0 {
-			return l.Weight
-		}
-	}
-	return 1.0
-}
-
-// scoreFor 返回线路用于排序与防抖比较的标量：加权模式下为 有效延迟/Weight，
-// 否则为有效延迟（等价旧行为）。需在持有 s.mu 时调用。
+// scoreFor 返回线路用于排序与防抖比较的标量（有效延迟）。需在持有 s.mu 时调用。
 func (s *Selector) scoreFor(r ProbeResult) time.Duration {
-	lat := s.latencyFor(r)
-	if !s.weightedMode() {
-		return lat
-	}
-	if w := s.weightOf(r.LineID); w > 0 && w != 1.0 {
-		return time.Duration(float64(lat) / w)
-	}
-	return lat
+	return s.latencyFor(r)
 }
 
 // Select 根据最新结果选线：锁线优先；否则取最优可用线路，且与当前线路的
@@ -588,43 +632,27 @@ func (s *Selector) Select() Selection {
 }
 
 // bestUsable 返回可用线路中最优的一条；无可用时返回空串。
-// 参与条件与比较规则（优先级从高到低）：
-//  1. 仅考虑 toolFilter 允许的工具线路；
-//  2. 加权模式下 Weight <= 0 的线路不参与自动选线（仍可展示与手动锁定）；
-//  3. 配置了 PreferRegion 时，命中偏好区域的可用线路优先（就近优先）；
-//  4. 其余按 score 排序：加权模式 = 有效延迟/Weight，否则 = 有效延迟。
+// 参与条件：仅考虑 toolFilter 允许的工具线路；按有效延迟升序取最优。
 func (s *Selector) bestUsable() string {
-	weighted := s.weightedMode()
 	type cand struct {
-		id     string
-		score  time.Duration
-		region bool
+		id    string
+		score time.Duration
 	}
 	var cands []cand
 	for _, l := range s.lines {
 		if !s.toolAllowed(l.Tool) {
 			continue
 		}
-		if weighted && l.Weight <= 0 {
-			continue
-		}
 		r, ok := s.results[l.ID]
 		if !ok || !s.usable(r) {
 			continue
 		}
-		cands = append(cands, cand{
-			id:     l.ID,
-			score:  s.scoreFor(r),
-			region: s.preferRegion != "" && l.Region == s.preferRegion,
-		})
+		cands = append(cands, cand{id: l.ID, score: s.scoreFor(r)})
 	}
 	if len(cands) == 0 {
 		return ""
 	}
 	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].region != cands[j].region {
-			return cands[i].region
-		}
 		return cands[i].score < cands[j].score
 	})
 	return cands[0].id
@@ -666,6 +694,9 @@ func (s *Selector) Unlock() {
 type State struct {
 	Lines   []Line
 	Results map[string]ProbeResult
+	// Health lineID -> 健康状态（healthy/degraded/unreachable）。
+	// 尚无探测记录的线路不出现（如刚 SetLines 未首轮探测）。
+	Health  map[string]HealthState
 	Current string
 	Locked  string
 }
@@ -675,12 +706,15 @@ func (s *Selector) Snapshot() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	results := make(map[string]ProbeResult, len(s.results))
+	health := make(map[string]HealthState, len(s.results))
 	for k, v := range s.results {
 		results[k] = v
+		health[k] = stateOf(v.ConsecutiveFailures, s.failureThreshold)
 	}
 	return State{
 		Lines:   append([]Line(nil), s.lines...),
 		Results: results,
+		Health:  health,
 		Current: s.current,
 		Locked:  s.lockedLine,
 	}

@@ -1,7 +1,7 @@
-import React, {useEffect} from 'react'
+import React, {useEffect, useState} from 'react'
 import {Outlet, useLocation, useNavigate} from 'react-router-dom'
 import type {MenuProps} from 'antd'
-import {Avatar, Dropdown, Layout, Menu, Popover, Space, theme as antTheme, Tooltip, Typography,} from 'antd'
+import {Avatar, Dropdown, Layout, Menu, Space, theme as antTheme, Tooltip, Typography,} from 'antd'
 import {
     ApartmentOutlined,
     ApiOutlined,
@@ -42,11 +42,14 @@ import {
     CodeOutlined,
     CloudOutlined,
     NotificationOutlined,
+    ContainerOutlined,
 } from '@ant-design/icons'
 import {useTranslation} from 'react-i18next'
 import {useAppStore, wallpaperList, hasWallpaper, getWallpaperBg} from '../store/appStore'
+import HealthBadge from '../components/HealthBadge'
 import type {WallpaperKey} from '../store/appStore'
 import i18n from '../i18n'
+import request from '../api/request'
 
 const {Sider, Header, Content} = Layout
 const {Text} = Typography
@@ -56,7 +59,8 @@ const MainLayout: React.FC = () => {
     const {t} = useTranslation()
     const navigate = useNavigate()
     const location = useLocation()
-    const {username, collapsed, setCollapsed, logout, language, setLanguage, uiMode, setUIMode, wallpaper, setWallpaper} = useAppStore()
+    const {username, roles, isAdmin: adminFlag, collapsed, setCollapsed, logout, language, setLanguage, uiMode, setUIMode, wallpaper, setWallpaper} = useAppStore()
+    const canAdmin = adminFlag || username === 'admin' || roles.split(',').includes('admin')
     const {token} = antTheme.useToken()
     const hasWp = hasWallpaper(wallpaper)
     const isDark = uiMode === 'dark'
@@ -70,8 +74,11 @@ const MainLayout: React.FC = () => {
 
     // 根据当前路径计算选中的菜单项
     const selectedKey = location.pathname.replace(/^\//, '') || 'dashboard'
-    const openKeys = getOpenKeys(location.pathname)
+    const [openKeys, setOpenKeys] = useState<string[]>(() => getOpenKeys(location.pathname))
 
+    useEffect(() => {
+        setOpenKeys(getOpenKeys(location.pathname))
+    }, [location.pathname])
 
     const menuItems: MenuProps['items'] = [
         {
@@ -80,13 +87,16 @@ const MainLayout: React.FC = () => {
             label: t('menu.dashboard'),
         },
         {
-            key: 'port-mapping',
-            icon: <SwapOutlined/>,
-            label: t('menu.portMapping'),
+            key: 'tunnel',
+            icon: <CloudOutlined/>,
+            label: t('menu.tunnel'),
             children: [
                 {key: 'port-forward', icon: <NodeIndexOutlined/>, label: t('menu.portForward')},
                 {key: 'stun', icon: <WifiOutlined/>, label: t('menu.stun')},
-                {key: 'tunservice', icon: <ApartmentOutlined/>, label: t('menu.tunservice')},
+                {key: 'frp/client', icon: <ApiOutlined/>, label: t('menu.frpc')},
+                {key: 'frp/server', icon: <CloudServerOutlined/>, label: t('menu.frps')},
+                {key: 'cftunnel', icon: <CloudOutlined/>, label: t('menu.cfTunnel')},
+                {key: 'wireguard', icon: <SafetyOutlined/>, label: t('menu.wireguard')},
             ],
         },
         {
@@ -94,7 +104,10 @@ const MainLayout: React.FC = () => {
             icon: <ApartmentOutlined/>,
             label: t('menu.networkGroup'),
             children: [
-                {key: 'wireguard', icon: <SafetyOutlined/>, label: t('menu.wireguard')},
+                {key: 'nps/client', icon: <ApiOutlined/>, label: t('menu.npsClient')},
+                {key: 'nps/server', icon: <CloudServerOutlined/>, label: t('menu.npsServer')},
+                {key: 'easytier/client', icon: <ApiOutlined/>, label: t('menu.easytierClient')},
+                {key: 'easytier/server', icon: <CloudServerOutlined/>, label: t('menu.easytierServer')},
             ],
         },
         {
@@ -128,21 +141,6 @@ const MainLayout: React.FC = () => {
                 {key: 'ipdb', icon: <DatabaseOutlined/>, label: t('menu.ipdb')},
             ],
         },
-        // ── 内网穿透 ──
-        {
-            key: 'tunnel',
-            icon: <CloudOutlined/>,
-            label: t('menu.tunnel'),
-            children: [
-                {key: 'cftunnel', icon: <CloudOutlined/>, label: t('menu.cfTunnel')},
-                {key: 'frp/client', icon: <ApiOutlined/>, label: t('menu.frpc')},
-                {key: 'frp/server', icon: <CloudServerOutlined/>, label: t('menu.frps')},
-                {key: 'nps/client', icon: <ApiOutlined/>, label: t('menu.npsClient')},
-                {key: 'nps/server', icon: <CloudServerOutlined/>, label: t('menu.npsServer')},
-                {key: 'easytier/client', icon: <ApiOutlined/>, label: t('menu.easytierClient')},
-                {key: 'easytier/server', icon: <CloudServerOutlined/>, label: t('menu.easytierServer')},
-            ],
-        },
         {
             key: 'intranet',
             icon: <ControlOutlined/>,
@@ -151,6 +149,7 @@ const MainLayout: React.FC = () => {
                 {key: 'dnsmasq', icon: <ControlOutlined/>, label: t('menu.dnsmasq')},
                 {key: 'wol', icon: <ThunderboltOutlined/>, label: t('menu.wol')},
                 {key: 'storage', icon: <FolderOpenOutlined/>, label: t('menu.storage')},
+                {key: 'docker/containers', icon: <ContainerOutlined/>, label: t('menu.dockerContainers')},
                 {key: 'cron', icon: <ClockCircleOutlined/>, label: t('menu.cron')},
             ],
         },
@@ -185,7 +184,6 @@ const MainLayout: React.FC = () => {
                 {key: 'ai/assistant', icon: <RobotOutlined/>, label: t('menu.aiAssistant')},
                 {key: 'ai/cron-task', icon: <ClockCircleOutlined/>, label: t('menu.aiCronTask')},
                 {key: 'ai/plugin', icon: <ApiOutlined/>, label: t('menu.aiPlugin')},
-                {key: 'ai/provider', icon: <CloudServerOutlined/>, label: t('menu.aiProvider')},
             ],
         },
         {
@@ -211,7 +209,7 @@ const MainLayout: React.FC = () => {
             children: [
                 {key: 'admin/logs', icon: <FileTextOutlined/>, label: t('menu.adminLogs')},
                 {key: 'admin/users', icon: <TeamOutlined/>, label: t('menu.adminUsers')},
-                {key: 'admin/oauth-providers', icon: <KeyOutlined/>, label: t('menu.oauthProviders') || 'OAuth 登录'},
+                {key: 'admin/oauth-providers', icon: <KeyOutlined/>, label: t('menu.oauthProviders')},
                 {key: 'settings', icon: <SettingOutlined/>, label: t('menu.settings')},
             ],
         },
@@ -223,6 +221,8 @@ const MainLayout: React.FC = () => {
             onClick: () => navigate('/help'),
         },
     ]
+
+    const visibleMenuItems = canAdmin ? menuItems : menuItems.filter(item => item && item.key !== 'admin')
 
     const userMenuItems: MenuProps['items'] = [
         {
@@ -237,7 +237,8 @@ const MainLayout: React.FC = () => {
             icon: <LogoutOutlined/>,
             label: t('common.logout'),
             danger: true,
-            onClick: () => {
+            onClick: async () => {
+                await request.post('/v1/auth/logout', {}, {timeout: 5000}).catch(() => undefined)
                 logout()
                 navigate('/login')
             },
@@ -357,8 +358,9 @@ const MainLayout: React.FC = () => {
                             theme={isDark ? 'dark' : 'light'}
                             mode="inline"
                             selectedKeys={[selectedKey]}
-                            defaultOpenKeys={openKeys}
-                            items={menuItems}
+                            openKeys={openKeys}
+                            onOpenChange={setOpenKeys}
+                            items={visibleMenuItems}
                             onClick={({key}) => navigate(`/${key}`)}
                             style={{
                                 borderRight: 0,
@@ -424,6 +426,9 @@ const MainLayout: React.FC = () => {
 
                         {/* 右侧工具栏 */}
                         <Space size={6}>
+                            {/* 系统健康状态 */}
+                            <HealthBadge/>
+
                             {/* 语言切换 */}
                             <Tooltip title={language === 'zh' ? 'Switch to English' : '切换为中文'}>
                                 <div
@@ -536,7 +541,7 @@ const MainLayout: React.FC = () => {
 
                     {/* 内容区（背景由 index.css 根据 data-wallpaper 控制，避免 hydration 闪烁） */}
                     {/* 关键：滚动放在内部 div，Content 本身不滚动，否则会破坏子 card 的 backdrop-filter */}
-                    <Content style={{
+                    <Content className={canAdmin ? undefined : 'np-readonly'} style={{
                         height: 'calc(100vh - 56px)',
                         overflow: 'hidden',
                     }}>
@@ -555,15 +560,18 @@ const MainLayout: React.FC = () => {
 }
 
 function getOpenKeys(pathname: string): string[] {
-    if (pathname.startsWith('/port-forward') || pathname.startsWith('/stun') || pathname.startsWith('/frp')) return ['port-mapping']
-    if (pathname.startsWith('/nps') || pathname.startsWith('/easytier') || pathname.startsWith('/wireguard')) return ['network']
+    if (pathname.startsWith('/cftunnel') || pathname.startsWith('/frp')) return ['tunnel']
+    if (pathname.startsWith('/wireguard')) return ['tunnel']
     if (pathname.startsWith('/mesh')) return ['mesh']
+    if (pathname.startsWith('/nps') || pathname.startsWith('/easytier')) return ['network']
+    if (pathname.startsWith('/port-forward') || pathname.startsWith('/stun')) return ['tunnel']
     if (pathname.startsWith('/ddns') || pathname.startsWith('/caddy')) return ['web-service']
     if (pathname.startsWith('/ipdb') || pathname.startsWith('/access') || pathname.startsWith('/security')) return ['security']
     if (pathname.startsWith('/dnsmasq') || pathname.startsWith('/wol') || pathname.startsWith('/storage') || pathname.startsWith('/cron')) return ['intranet']
     if (pathname.startsWith('/domain')) return ['domain']
     if (pathname.startsWith('/callback')) return ['callback']
     if (pathname.startsWith('/ai')) return ['ai']
+    if (pathname.startsWith('/monitor')) return ['monitor']
     if (pathname.startsWith('/admin') || pathname.startsWith('/settings')) return ['admin']
     return []
 }

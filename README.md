@@ -7,7 +7,7 @@
 *An all-in-one panel for NAT traversal, site-to-site networking & reverse proxy — built for home labs, NAS and small networks.*
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange.svg)](LICENSE)
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go)](https://golang.org/)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://golang.org/)
 [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react)](https://reactjs.org/)
 [![Ant Design](https://img.shields.io/badge/Ant%20Design-5-1677FF?logo=antdesign)](https://ant.design/)
 [![Vite](https://img.shields.io/badge/Vite-7-646CFF?logo=vite)](https://vitejs.dev/)
@@ -105,7 +105,7 @@
 
 | 层 | 技术 |
 |------|------|
-| **后端** Backend | Go 1.25 · Gin · GORM + SQLite · JWT 认证 |
+| **后端** Backend | Go 1.26 · Gin · GORM + SQLite · JWT 认证 |
 | **前端** Frontend | React 18 · TypeScript · Ant Design 5 · Vite 7 · react-i18next |
 | **桌面端** Desktop | Electron（跨平台桌面应用封装） |
 | **集成库** Integrations | FRP · NPS · Caddy · Coraza · DDNS-Go · lego (ACME) · pion/stun · miekg/dns · WireGuard |
@@ -116,6 +116,10 @@
 ## 🚀 快速开始 / Quick Start
 
 > 最新发布版见 [Releases](../../releases)（当前 v0.3.0）。默认监听 `8080` 端口，浏览器访问 `http://localhost:8080` 即可。
+>
+> 敏感配置字段加密为可选项：设置恰好 32 字节的 `NETPANEL_SECRET_KEY`，或在数据目录放置 `secret.key`，即可启用字段级 AES-256-GCM 加密；两者均未配置时，应用仍可启动，但敏感字段将以明文存储。未加密不代表 SQLite 整库加密，请严格限制数据目录、备份文件和主机访问权限。
+>
+> 如果数据库中已有加密凭据，必须保留并备份原 `secret.key`（或使用原 `NETPANEL_SECRET_KEY`）；没有原密钥时无法解密旧凭据。删除密钥来关闭加密会使旧密文无法恢复；在切换模式前先备份数据库，并确认旧凭据已迁移或可重新录入。密钥一经使用不得随意更换。
 
 ### 方式一：直接下载运行（推荐）
 
@@ -197,7 +201,7 @@ curl -fsSL https://raw.githubusercontent.com/PIKACHUIM/NetPanel/main/scripts/ins
 
 ### 方式四：从源码构建
 
-需要 Go 1.25+ 和 Node.js 20.19+（CI 环境：Go 1.25 / Node 24）。
+需要 Go 1.26+ 和 Node.js 20.19+（CI 环境：Go 1.26 / Node 24）。
 
 ```bash
 # 克隆仓库
@@ -232,7 +236,7 @@ NetPanel/
 │   ├── service/            # 功能服务：portforward / stun / frp / nps / cftunnel /
 │   │                       #   easytier / wireguard / meshnode / caddy / cert /
 │   │                       #   firewall / access / waf / mcp / linereg / selector /
-│   │                       #   tunservice / monitor / ddns / dnsmasq / cron /
+│   │                       #   monitor / ddns / dnsmasq / cron /
 │   │                       #   storage / wol / syslog / ai / oauth / callback ...
 │   ├── pkg/                # 公共库（config / logger / secret / sysutil / utils ...）
 │   └── embed/              # 前端静态文件嵌入（embed.go + dist/）
@@ -273,7 +277,7 @@ NetPanel/
 
 ### 环境要求
 
-- Go 1.25+（参考 `backend/go.mod`，CI 使用 Go 1.25）
+- Go 1.26+（参考 `backend/go.mod`，CI 使用 Go 1.26）
 - Node.js 20.19+（CI 使用 Node 24）
 - Git
 
@@ -305,7 +309,7 @@ make windows-amd64
 
 ### 代码规范
 
-- 后端遵循 Go 惯用法，PR 门禁会执行 `go vet`、`go build` 与单元测试（Go 1.25）
+- 后端遵循 Go 惯用法，PR 门禁会执行 `go vet`、`go build` 与单元测试（Go 1.26）
 - 前端使用 TypeScript 严格模式，PR 门禁会执行类型检查与生产构建
 - 提交前请确保本地能通过 `go vet ./... && go test ./...` 与前端构建
 - UI 文案国际化：新增界面文案请同时补充 `webpage/src/i18n` 中的中文与英文条目

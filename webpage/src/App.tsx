@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
-import { Spin } from 'antd'
+import { Button, Result, Spin } from 'antd'
+import { useTranslation } from 'react-i18next'
 import MainLayout from './layouts/MainLayout'
 import LoginPage from './pages/Login'
 import InitSetup from './pages/InitSetup'
@@ -18,7 +19,6 @@ const NpsServer = lazy(() => import('./pages/NpsServer'))
 const NpsClient = lazy(() => import('./pages/NpsClient'))
 const EasytierClient = lazy(() => import('./pages/EasytierClient'))
 const EasytierServer = lazy(() => import('./pages/EasytierServer'))
-const TunService = lazy(() => import('./pages/TunService'))
 const Wireguard = lazy(() => import('./pages/Wireguard'))
 const Ddns = lazy(() => import('./pages/Ddns'))
 const Caddy = lazy(() => import('./pages/Caddy'))
@@ -35,6 +35,7 @@ const Help = lazy(() => import('./pages/Help'))
 const Dnsmasq = lazy(() => import('./pages/Dnsmasq'))
 const Cron = lazy(() => import('./pages/Cron'))
 const Storage = lazy(() => import('./pages/Storage'))
+const DockerContainers = lazy(() => import('./pages/DockerContainers'))
 const IpDb = lazy(() => import('./pages/IpDb'))
 const Access = lazy(() => import('./pages/Access'))
 const CallbackAccount = lazy(() => import('./pages/CallbackAccount'))
@@ -76,16 +77,44 @@ const PrivateRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => 
   return <>{children}</>
 }
 
-// 初始化守卫：未初始化时强制跳转初始化向导
+const AdminRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { username, roles, isAdmin } = useAppStore()
+  const { t } = useTranslation()
+  const canAdmin = isAdmin || username === 'admin' || roles.split(',').includes('admin')
+  if (!canAdmin) {
+    return (
+      <Result
+        status="403"
+        title={t('common.adminRequired')}
+        subTitle={t('common.adminOnlyPage')}
+        extra={<Button type="primary" onClick={() => window.location.assign('/dashboard')}>{t('common.returnDashboard')}</Button>}
+      />
+    )
+  }
+  return <>{children}</>
+}
+
+// 初始化守卫：状态未知时禁止跳过初始化检查。
 const InitGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<'loading' | 'init' | 'done'>('loading')
-  useEffect(() => {
+  const [state, setState] = useState<'loading' | 'init' | 'done' | 'error'>('loading')
+  const checkStatus = () => {
+    setState('loading')
     initApi.status()
-      .then((res: any) => setState(res?.data?.initialized === false ? 'init' : 'done'))
-      .catch(() => setState('done'))
-  }, [])
+      .then((res: any) => {
+        const initialized = res?.data?.initialized
+        setState(typeof initialized === 'boolean' ? (initialized ? 'done' : 'init') : 'error')
+      })
+      .catch(() => setState('error'))
+  }
+  useEffect(() => { checkStatus() }, [])
   if (state === 'loading') return <div style={{ display: 'flex', height: '100vh', alignItems: 'center', justifyContent: 'center' }}><Spin size="large" /></div>
   if (state === 'init') return <Navigate to="/setup" replace />
+  if (state === 'error') return (
+    <div style={{ display: 'flex', minHeight: '100vh', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+      <span>无法确认初始化状态，请检查服务连接后重试。</span>
+      <Button onClick={checkStatus}>重新检查</Button>
+    </div>
+  )
   return <>{children}</>
 }
 
@@ -93,7 +122,7 @@ const App: React.FC = () => {
   return (
     <Routes>
       <Route path="/setup" element={<InitSetup />} />
-      <Route path="/onboarding" element={<Onboarding />} />
+      <Route path="/onboarding" element={<PrivateRoute><Onboarding /></PrivateRoute>} />
       <Route path="/login" element={<InitGuard><LoginPage /></InitGuard>} />
       <Route path="/oauth/callback" element={<Suspense fallback={<PageLoader />}><OAuthCallback /></Suspense>} />
       <Route
@@ -115,7 +144,6 @@ const App: React.FC = () => {
         <Route path="easytier/client" element={<Suspense fallback={<PageLoader />}><EasytierClient /></Suspense>} />
         <Route path="easytier/server" element={<Suspense fallback={<PageLoader />}><EasytierServer /></Suspense>} />
         <Route path="cftunnel" element={<Suspense fallback={<PageLoader />}><CfTunnel /></Suspense>} />
-        <Route path="tunservice" element={<Suspense fallback={<PageLoader />}><TunService /></Suspense>} />
         <Route path="wireguard" element={<Suspense fallback={<PageLoader />}><Wireguard /></Suspense>} />
         <Route path="ddns" element={<Suspense fallback={<PageLoader />}><Ddns /></Suspense>} />
         <Route path="caddy" element={<Suspense fallback={<PageLoader />}><Caddy /></Suspense>} />
@@ -131,14 +159,16 @@ const App: React.FC = () => {
         <Route path="dnsmasq" element={<Suspense fallback={<PageLoader />}><Dnsmasq /></Suspense>} />
         <Route path="cron" element={<Suspense fallback={<PageLoader />}><Cron /></Suspense>} />
         <Route path="storage" element={<Suspense fallback={<PageLoader />}><Storage /></Suspense>} />
+        <Route path="docker/containers" element={<Suspense fallback={<PageLoader />}><DockerContainers /></Suspense>} />
         <Route path="ipdb" element={<Suspense fallback={<PageLoader />}><IpDb /></Suspense>} />
         <Route path="access" element={<Suspense fallback={<PageLoader />}><Access /></Suspense>} />
         <Route path="callback/account" element={<Suspense fallback={<PageLoader />}><CallbackAccount /></Suspense>} />
         <Route path="callback/task" element={<Suspense fallback={<PageLoader />}><CallbackTask /></Suspense>} />
-        <Route path="settings" element={<Suspense fallback={<PageLoader />}><Settings /></Suspense>} />
-        <Route path="admin/logs" element={<Suspense fallback={<PageLoader />}><SystemLogs /></Suspense>} />
-        <Route path="admin/users" element={<Suspense fallback={<PageLoader />}><UserManagement /></Suspense>} />
-        <Route path="admin/oauth-providers" element={<Suspense fallback={<PageLoader />}><OAuthProviders /></Suspense>} />
+        <Route path="settings" element={<AdminRoute><Suspense fallback={<PageLoader />}><Settings /></Suspense></AdminRoute>} />
+        <Route path="admin/logs" element={<AdminRoute><Suspense fallback={<PageLoader />}><SystemLogs /></Suspense></AdminRoute>} />
+        <Route path="admin/audit" element={<AdminRoute><Navigate to="/admin/logs?view=audit" replace /></AdminRoute>} />
+        <Route path="admin/users" element={<AdminRoute><Suspense fallback={<PageLoader />}><UserManagement /></Suspense></AdminRoute>} />
+        <Route path="admin/oauth-providers" element={<AdminRoute><Suspense fallback={<PageLoader />}><OAuthProviders /></Suspense></AdminRoute>} />
         <Route path="mesh/nodes" element={<Suspense fallback={<PageLoader />}><MeshNodes /></Suspense>} />
         <Route path="mesh/tunnels" element={<Suspense fallback={<PageLoader />}><MeshTunnels /></Suspense>} />
         <Route path="mesh/topology" element={<Suspense fallback={<PageLoader />}><MeshTopology /></Suspense>} />

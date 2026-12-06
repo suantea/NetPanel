@@ -55,10 +55,24 @@ export function getAnimeThemeBg(theme: ThemeMode): string | null {
   return getWallpaperBg(theme as WallpaperKey)
 }
 
+/**
+ * 判断系统是否偏好暗色。
+ * 用于首次访问时给出更符合用户预期的默认主题；SSR / 老浏览器下退化为亮色。
+ */
+function prefersDark(): boolean {
+  if (typeof window === 'undefined' || !window.matchMedia) return false
+  try {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches
+  } catch {
+    return false
+  }
+}
+
 interface AppState {
   token: string | null
   username: string | null
   roles: string
+  isAdmin: boolean
   language: 'zh' | 'en'
   // 新主题系统：UI 模式 + 壁纸 独立选择
   uiMode: UIMode
@@ -69,6 +83,7 @@ interface AppState {
   setToken: (token: string | null) => void
   setUsername: (username: string | null) => void
   setRoles: (roles: string) => void
+  setIsAdmin: (isAdmin: boolean) => void
   setLanguage: (lang: 'zh' | 'en') => void
   setUIMode: (mode: UIMode) => void
   setWallpaper: (wp: WallpaperKey) => void
@@ -83,14 +98,19 @@ export const useAppStore = create<AppState>()(
       token: null,
       username: null,
       roles: '',
+      isAdmin: false,
       language: 'zh',
-      uiMode: 'dark',
+      // 默认跟随系统偏好：系统是亮色就用亮色，是暗色才用暗色。
+      // 原实现硬编码 'dark'，与后端 initDefaultData 里 ensureConfig("theme","light")
+      // 的意图不一致，且会让首次使用的用户在白天看到刺眼的暗色界面。
+      uiMode: prefersDark() ? 'dark' : 'light',
       wallpaper: 'none',
-      theme: 'dark',
+      theme: prefersDark() ? 'dark' : 'light',
       collapsed: false,
       setToken: (token) => set({ token }),
       setUsername: (username) => set({ username }),
       setRoles: (roles) => set({ roles }),
+      setIsAdmin: (isAdmin) => set({ isAdmin }),
       setLanguage: (language) => set({ language }),
       setUIMode: (uiMode) => set({ uiMode, theme: uiMode }),
       setWallpaper: (wallpaper) => set((state) => ({
@@ -111,13 +131,15 @@ export const useAppStore = create<AppState>()(
         }
       },
       setCollapsed: (collapsed) => set({ collapsed }),
-      logout: () => set({ token: null, username: null, roles: '' }),
+      logout: () => set({ token: null, username: null, roles: '', isAdmin: false }),
     }),
     {
       name: 'netpanel-store',
       partialize: (state) => ({
         token: state.token,
         username: state.username,
+        roles: state.roles,
+        isAdmin: state.isAdmin,
         language: state.language,
         uiMode: state.uiMode,
         wallpaper: state.wallpaper,

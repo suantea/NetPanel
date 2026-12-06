@@ -19,6 +19,7 @@ import {
     Typography,
 } from 'antd'
 import {
+    CheckCircleOutlined,
     DeleteOutlined,
     DownloadOutlined,
     EditOutlined,
@@ -30,6 +31,7 @@ import {
 } from '@ant-design/icons'
 import {useTranslation} from 'react-i18next'
 import {cftunnelApi} from '../api'
+import {useAppStore} from '../store/appStore'
 import StatusTag from '../components/StatusTag'
 
 const {Option} = Select
@@ -43,6 +45,7 @@ const modeColor: Record<string, string> = {
 
 const CfTunnel: React.FC = () => {
     const {t} = useTranslation()
+    const token = useAppStore(state => state.token)
     const [data, setData] = useState<any[]>([])
     const [loading, setLoading] = useState(false)
     const [modalOpen, setModalOpen] = useState(false)
@@ -53,7 +56,7 @@ const CfTunnel: React.FC = () => {
     const [form] = Form.useForm()
     
     // 二进制检测和下载
-    const [binaryPath, setBinaryPath] = useState<string>('')
+    const [binaryVersion, setBinaryVersion] = useState<string>('')
     const [binaryExists, setBinaryExists] = useState(false)
     const [downloadInfo, setDownloadInfo] = useState<any>(null)
     const [downloading, setDownloading] = useState(false)
@@ -73,8 +76,10 @@ const CfTunnel: React.FC = () => {
         try {
             const pathRes = await cftunnelApi.getBinaryPath()
             const path = pathRes?.data?.binary_path || ''
-            setBinaryPath(path)
-            // 简单检测：如果路径存在且不为空，认为存在
+            const rawVersion = pathRes?.data?.version || ''
+            // 只保留版本号，如 "cloudflared version 2024.8.2 (built ...)" -> "2024.8.2"
+            const shortVersion = rawVersion.match(/version\s+(\S+)/)?.[1] || rawVersion
+            setBinaryVersion(shortVersion)
             setBinaryExists(!!path)
             
             const infoRes = await cftunnelApi.getDownloadInfo()
@@ -169,39 +174,59 @@ const CfTunnel: React.FC = () => {
             message.error(t('cftunnel.downloadFailed') + ': ' + t('common.unsupported'))
             return
         }
+        if (!token) {
+            message.error(t('login.loginFailed'))
+            return
+        }
 
         setDownloading(true)
         setDownloadProgress(0)
         message.loading({content: t('cftunnel.downloadingBinary'), key: 'download', duration: 0})
+        let completed = false
 
-        const url = cftunnelApi.downloadBinary()
-        const eventSource = new EventSource(url)
-
-        eventSource.onmessage = (event) => {
-            try {
-                const data = JSON.parse(event.data)
-                if (data.error) {
-                    message.error({content: t('cftunnel.downloadFailed') + ': ' + data.error, key: 'download'})
-                    setDownloading(false)
-                    eventSource.close()
-                } else if (data.done) {
-                    message.success({content: t('cftunnel.downloadSuccess'), key: 'download'})
-                    setDownloading(false)
-                    setDownloadProgress(100)
-                    eventSource.close()
-                    checkBinary() // 重新检测
-                } else if (data.percent !== undefined) {
-                    setDownloadProgress(Math.round(data.percent))
-                }
-            } catch (e) {
-                console.error('解析下载进度失败:', e)
+        try {
+            const response = await cftunnelApi.downloadBinary(token)
+            if (!response.ok) {
+                throw new Error((await response.text()) || `HTTP ${response.status}`)
             }
-        }
+            if (!response.body) throw new Error('浏览器不支持流式下载')
 
-        eventSource.onerror = () => {
-            message.error({content: t('cftunnel.downloadFailed'), key: 'download'})
+            const reader = response.body.getReader()
+            const decoder = new TextDecoder()
+            let buffer = ''
+            const handleFrame = (frame: string) => {
+                const data = frame.split(/\r?\n/)
+                    .filter(line => line.startsWith('data:'))
+                    .map(line => line.slice(5).trimStart())
+                    .join('\n')
+                if (!data) return
+                const event = JSON.parse(data)
+                if (event.error) throw new Error(event.error)
+                if (event.done) {
+                    completed = true
+                    setDownloadProgress(100)
+                    message.success({content: t('cftunnel.downloadSuccess'), key: 'download'})
+                } else if (event.percent !== undefined) {
+                    setDownloadProgress(Math.round(event.percent))
+                }
+            }
+
+            while (true) {
+                const {value, done} = await reader.read()
+                buffer += value ? decoder.decode(value, {stream: !done}) : decoder.decode()
+                const frames = buffer.split(/\r?\n\r?\n/)
+                buffer = frames.pop() || ''
+                for (const frame of frames) handleFrame(frame)
+                if (done) break
+            }
+            if (buffer.trim()) handleFrame(buffer)
+            if (!completed) throw new Error('下载连接提前结束')
+            void checkBinary()
+        } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error)
+            message.error({content: t('cftunnel.downloadFailed') + ': ' + detail, key: 'download'})
+        } finally {
             setDownloading(false)
-            eventSource.close()
         }
     }
 
@@ -294,53 +319,40 @@ const CfTunnel: React.FC = () => {
 
     return (
         <div>
-            {!binaryExists && (
-                <Alert
-                    message={t('cftunnel.binaryNotFound')}
-                    description={
-                        <div>
-                            <p>{t('cftunnel.binaryNotFoundDesc')}</p>
-                            {binaryPath && <p><Text code>{binaryPath}</Text></p>}
-                            {downloadInfo?.supported && (
-                                <>
-                                    <p>{t('cftunnel.autoDownloadSupported')}</p>
-                                    <Button
-                                        type="primary"
-                                        icon={<DownloadOutlined/>}
-                                        onClick={downloadBinary}
-                                        loading={downloading}
-                                        disabled={downloading}
-                                    >
-                                        {t('cftunnel.downloadBinary')}
-                                    </Button>
-                                    {downloading && (
-                                        <Progress percent={downloadProgress} style={{marginTop: 12, maxWidth: 400}}/>
-                                    )}
-                                </>
-                            )}
-                            <p style={{marginTop: 12}}>
-                                {t('cftunnel.manualDownloadHint')}
-                                <Link href="https://github.com/cloudflare/cloudflared/releases" target="_blank" style={{marginLeft: 8}}>
-                                    GitHub Releases
-                                </Link>
-                            </p>
-                        </div>
-                    }
-                    type="warning"
-                    showIcon
-                    closable
-                    style={{marginBottom: 16}}
-                />
-            )}
+            <div style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16}}>
+                <Space>
+                    <Button type="primary" icon={<PlusOutlined/>} onClick={openCreate}>
+                        {t('common.create')}
+                    </Button>
+                    <Button icon={<ReloadOutlined/>} onClick={load}>
+                        {t('common.refresh')}
+                    </Button>
+                </Space>
+                <Space>
+                    {binaryExists ? (
+                        <Tag color="blue" icon={<CheckCircleOutlined/>}>
+                            cloudflared {binaryVersion || ''}
+                        </Tag>
+                    ) : downloadInfo?.supported ? (
+                        <Button
+                            icon={<DownloadOutlined/>}
+                            onClick={downloadBinary}
+                            loading={downloading}
+                            disabled={downloading}
+                        >
+                            {t('cftunnel.downloadBinary')}
+                        </Button>
+                    ) : (
+                        <Link href="https://github.com/cloudflare/cloudflared/releases" target="_blank">
+                            {t('cftunnel.manualDownload')}
+                        </Link>
+                    )}
+                </Space>
+            </div>
 
-            <Space style={{marginBottom: 16}}>
-                <Button type="primary" icon={<PlusOutlined/>} onClick={openCreate}>
-                    {t('common.create')}
-                </Button>
-                <Button icon={<ReloadOutlined/>} onClick={load}>
-                    {t('common.refresh')}
-                </Button>
-            </Space>
+            {downloading && (
+                <Progress percent={downloadProgress} style={{marginBottom: 16}}/>
+            )}
 
             <Table
                 rowKey="id"
