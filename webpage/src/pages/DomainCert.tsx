@@ -252,15 +252,17 @@ const DomainCert: React.FC = () => {
     setDnsMode('auto')
     if (record) {
       setEditRecord(record)
-      let domainEntries: DomainEntry[]
+      // acme-ip 用 TextArea 直接编辑纯 IP 列表（换行分隔），不走 DomainEntry 数组
+      const isIPCert = record.cert_type === 'acme-ip'
+      let domains: any
       try {
         const arr: string[] = JSON.parse(record.domains || '[]')
-        domainEntries = domainsToEntries(arr)
+        domains = isIPCert ? arr.join('\n') : domainsToEntries(arr)
       } catch {
-        domainEntries = [{ base: '', wildcard: false, includeRoot: true }]
+        domains = isIPCert ? '' : [{ base: '', wildcard: false, includeRoot: true }]
       }
       setDnsMode(record.dns_mode || 'auto')
-      form.setFieldsValue({ ...record, domains: domainEntries })
+      form.setFieldsValue({ ...record, domains })
     } else {
       setEditRecord(null)
       form.resetFields()
